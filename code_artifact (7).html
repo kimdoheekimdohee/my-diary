@@ -1,0 +1,4203 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, interactive-widget=resizes-content" />
+  <title>타임라인 일기 & 버킷리스트 아카이브</title>
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- React 18 UMD (CDN + 폴백) -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script>window.React || document.write('<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"><\/script>');</script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script>window.ReactDOM || document.write('<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"><\/script>');</script>
+
+  <!-- SheetJS (xlsx 0.18.5) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+
+  <!-- Google Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Gowun+Batang:wght@400;700&family=IBM+Plex+Sans+KR:wght@400;500;600;700&family=Nanum+Pen+Script&family=Noto+Serif+KR:wght@400;600;700&display=swap" rel="stylesheet" />
+
+  <style>
+    :root {
+      --app-font: 'IBM Plex Sans KR', -apple-system, BlinkMacSystemFont, sans-serif;
+      --theme-main: #F4CB74;
+      --theme-soft: #FDF6E4;
+      --theme-ink: #5C430D;
+      --theme-border: #E8D5A3;
+    }
+
+    html {
+      font-size: 16px;
+      font-family: var(--app-font);
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: var(--app-font);
+      background-color: #EFECE6;
+      color: #26231F;
+      -webkit-tap-highlight-color: transparent;
+      overscroll-behavior-y: none;
+    }
+
+    .font-serif-bucket {
+      font-family: 'Noto Serif KR', 'Gowun Batang', serif;
+    }
+
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+    .thin-scroll::-webkit-scrollbar { width: 5px; height: 5px; }
+    .thin-scroll::-webkit-scrollbar-track { background: transparent; }
+    .thin-scroll::-webkit-scrollbar-thumb { background: #D4CEC4; border-radius: 999px; }
+
+    .paper-check {
+      appearance: none;
+      -webkit-appearance: none;
+      width: 1.1rem;
+      height: 1.1rem;
+      border: 1.5px solid #9E9689;
+      border-radius: 0.3rem;
+      background: #fff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .paper-check:checked {
+      background: #3B3630;
+      border-color: #3B3630;
+    }
+    .paper-check:checked::after {
+      content: '✓';
+      color: #FAF8F5;
+      font-size: 0.72rem;
+      font-weight: 700;
+      line-height: 1;
+    }
+
+    @media print {
+      body * { visibility: hidden !important; }
+      #pdf-print-area, #pdf-print-area * {
+        visibility: visible !important;
+      }
+      #pdf-print-area {
+        position: fixed !important;
+        left: 0 !important;
+        top: 0 !important;
+        width: 100% !important;
+        height: auto !important;
+        overflow: visible !important;
+        background: #ffffff !important;
+        padding: 12mm !important;
+        z-index: 99999 !important;
+      }
+      .no-print { display: none !important; }
+      .print-break-inside { break-inside: avoid; page-break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script>
+    (function () {
+      const h = React.createElement;
+      const Fragment = React.Fragment;
+      const { useState, useEffect, useRef, useMemo, useCallback } = React;
+
+      // =========================================================================
+      // 1. 안전한 스토리지 헬퍼 (미리보기/샌드박스 환경 1.2초 타임아웃 및 메모리 폴백)
+      // =========================================================================
+      const memoryStorage = {};
+
+      function safeGetStorage(key) {
+        try {
+          const val = window.localStorage.getItem(key);
+          if (val !== null) return val;
+        } catch (e) {}
+        return Object.prototype.hasOwnProperty.call(memoryStorage, key) ? memoryStorage[key] : null;
+      }
+
+      function safeSetStorage(key, value) {
+        memoryStorage[key] = value;
+        try {
+          window.localStorage.setItem(key, value);
+        } catch (e) {}
+      }
+
+      const IDB_NAME = 'tl-diary';
+      const IDB_STORE = 'kv';
+      const IDB_KEY = 'entries';
+      let memoryEntriesCache = [];
+
+      function loadEntriesFromIDB() {
+        return new Promise((resolve) => {
+          if (typeof window === 'undefined' || !window.indexedDB) {
+            resolve(memoryEntriesCache);
+            return;
+          }
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              resolve(memoryEntriesCache);
+            }
+          }, 1200);
+
+          try {
+            const req = window.indexedDB.open(IDB_NAME, 1);
+            req.onupgradeneeded = (ev) => {
+              const db = ev.target.result;
+              if (!db.objectStoreNames.contains(IDB_STORE)) {
+                db.createObjectStore(IDB_STORE);
+              }
+            };
+            req.onsuccess = (ev) => {
+              try {
+                const db = ev.target.result;
+                const tx = db.transaction(IDB_STORE, 'readonly');
+                const store = tx.objectStore(IDB_STORE);
+                const getReq = store.get(IDB_KEY);
+                getReq.onsuccess = () => {
+                  if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    const res = Array.isArray(getReq.result) ? getReq.result : memoryEntriesCache;
+                    memoryEntriesCache = res;
+                    resolve(res);
+                  }
+                };
+                getReq.onerror = () => {
+                  if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(memoryEntriesCache);
+                  }
+                };
+              } catch (err) {
+                if (!settled) {
+                  settled = true;
+                  clearTimeout(timer);
+                  resolve(memoryEntriesCache);
+                }
+              }
+            };
+            req.onerror = () => {
+              if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve(memoryEntriesCache);
+              }
+            };
+          } catch (err) {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(memoryEntriesCache);
+            }
+          }
+        });
+      }
+
+      function saveEntriesToIDB(entries) {
+        memoryEntriesCache = entries;
+        return new Promise((resolve) => {
+          if (typeof window === 'undefined' || !window.indexedDB) {
+            resolve();
+            return;
+          }
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              resolve();
+            }
+          }, 1200);
+
+          try {
+            const req = window.indexedDB.open(IDB_NAME, 1);
+            req.onupgradeneeded = (ev) => {
+              const db = ev.target.result;
+              if (!db.objectStoreNames.contains(IDB_STORE)) {
+                db.createObjectStore(IDB_STORE);
+              }
+            };
+            req.onsuccess = (ev) => {
+              try {
+                const db = ev.target.result;
+                const tx = db.transaction(IDB_STORE, 'readwrite');
+                const store = tx.objectStore(IDB_STORE);
+                store.put(entries, IDB_KEY);
+                tx.oncomplete = () => {
+                  if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve();
+                  }
+                };
+                tx.onerror = () => {
+                  if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve();
+                  }
+                };
+              } catch (err) {
+                if (!settled) {
+                  settled = true;
+                  clearTimeout(timer);
+                  resolve();
+                }
+              }
+            };
+            req.onerror = () => {
+              if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve();
+              }
+            };
+          } catch (err) {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve();
+            }
+          }
+        });
+      }
+
+      function resizeImageFileToJpeg(file, maxSide, quality) {
+        return new Promise((resolve) => {
+          if (!file) {
+            resolve(null);
+            return;
+          }
+          const reader = new FileReader();
+          reader.onload = (ev) => {
+            const img = new Image();
+            img.onload = () => {
+              try {
+                let w = img.width;
+                let hVal = img.height;
+                if (w > maxSide || hVal > maxSide) {
+                  if (w >= hVal) {
+                    hVal = Math.round((hVal * maxSide) / w);
+                    w = maxSide;
+                  } else {
+                    w = Math.round((w * maxSide) / hVal);
+                    hVal = maxSide;
+                  }
+                }
+                const canvas = document.createElement('canvas');
+                canvas.width = w;
+                canvas.height = hVal;
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#FFFFFF';
+                ctx.fillRect(0, 0, w, hVal);
+                ctx.drawImage(img, 0, 0, w, hVal);
+                resolve(canvas.toDataURL('image/jpeg', quality));
+              } catch (err) {
+                resolve(null);
+              }
+            };
+            img.onerror = () => resolve(null);
+            img.src = ev.target.result;
+          };
+          reader.onerror = () => resolve(null);
+          reader.readAsDataURL(file);
+        });
+      }
+
+      // =========================================================================
+      // 2. 상수 · 테마 · 8개 고정 카테고리 · 날짜/문자열 유틸리티
+      // =========================================================================
+      const STORAGE_KEYS = {
+        CHRON: 'tl-chron',
+        BUCKET: 'tl-bucket',
+        TAGS: 'tl-tags2',
+        SETTINGS: 'tl-set',
+        LAST_BACKUP: 'tl-lastbk',
+        GEMINI_KEY: 'tl-gemini-key',
+        INIT_FLAG: 'tl-init-flag-v3'
+      };
+
+      const DEFAULT_TAGS = ['통찰', '해냄', '해볼래', '모임', '버킷리스트'];
+
+      const THEMES = [
+        { name: '연노랑', main: '#F4CB74', soft: '#FDF6E4', ink: '#5C430D', border: '#E8D5A3' },
+        { name: '세이지 그린', main: '#8FC1A9', soft: '#EEF7F2', ink: '#1E4634', border: '#BDD9CB' },
+        { name: '로즈 코랄', main: '#F2A6A6', soft: '#FDF0F0', ink: '#632222', border: '#E8C1C1' },
+        { name: '스카이 블루', main: '#8EC5E8', soft: '#EEF6FC', ink: '#1B435E', border: '#BDD9EC' },
+        { name: '라벤더', main: '#BCA7E8', soft: '#F4F0FC', ink: '#392563', border: '#D4C7EE' }
+      ];
+
+      const FONTS = [
+        { name: '둥근 고딕', css: "'IBM Plex Sans KR', sans-serif" },
+        { name: '감성 명조', css: "'Gowun Batang', 'Noto Serif KR', serif" },
+        { name: '손글씨풍', css: "'Nanum Pen Script', cursive" }
+      ];
+
+      const FONT_SIZES = [
+        { label: '아주 작게', px: '14px' },
+        { label: '작게', px: '15px' },
+        { label: '보통', px: '16px' },
+        { label: '크게', px: '18px' }
+      ];
+
+      const BUCKET_CATEGORIES = [
+        { name: '건강&체력', bg: '#E4EFE7', border: '#B8D4C0', text: '#24422E', dot: '#3E7A52' },
+        { name: '재테크&경제', bg: '#F6EDD9', border: '#DFC99B', text: '#4E3B16', dot: '#9A7426' },
+        { name: '공부&자기계발', bg: '#E3EBF6', border: '#B5C9E4', text: '#1E3654', dot: '#36659E' },
+        { name: '관계&사랑', bg: '#F7E4E6', border: '#E3B8BE', text: '#542128', dot: '#A6414F' },
+        { name: '취미&여가', bg: '#EDE6F6', border: '#C9B8E3', text: '#372452', dot: '#6A479E' },
+        { name: '여행&경험', bg: '#E1F0F2', border: '#B0D4D9', text: '#1C4247', dot: '#337982' },
+        { name: '마인드셋&내면', bg: '#F8EAE0', border: '#E4C2AA', text: '#543018', dot: '#A15B2B' },
+        { name: '나눔&환경', bg: '#EBF0E1', border: '#C5D2AD', text: '#32421B', dot: '#5E7C32' }
+      ];
+
+      const CATEGORY_KEYWORDS = {
+        '건강&체력': ['운동', '러닝', '달리기', '헬스', '수영', '요가', '필라테스', '다이어트', '체중', '근육', '건강', '검진', '등산', '걷기', '만보', '마라톤', '식단', '금주', '금연', '수면', '스트레칭', '자전거', '테니스', '골프', '바디프로필', '체력'],
+        '재테크&경제': ['돈', '저축', '적금', '예금', '투자', '주식', 'etf', '부동산', '청약', '연금', '비상금', '자산', '부업', '수익', '월급', '연봉', '가계부', '절약', '재테크', '경제', '통장', '천만', '백만', '억', '대출', '소비'],
+        '공부&자기계발': ['공부', '책', '독서', '완독', '영어', '일본어', '중국어', '어학', '자격증', '시험', '강의', '수업', '코딩', '개발', '글쓰기', '블로그', '유튜브', '스피치', '토익', '오픽', '대학원', '논문', '포트폴리오', '이직', '커리어', '자기계발', '뉴스레터'],
+        '관계&사랑': ['부모님', '엄마', '아빠', '가족', '동생', '언니', '오빠', '형', '누나', '친구', '연인', '남친', '여친', '남편', '아내', '결혼', '연애', '소개팅', '효도', '안부', '모임', '편지', '선물', '대화', '사랑', '관계', '반려견', '반려묘', '강아지', '고양이'],
+        '취미&여가': ['그림', '드로잉', '피아노', '기타', '악기', '노래', '요리', '베이킹', '사진', '카메라', '영화', '전시', '뮤지컬', '콘서트', '공연', '도자기', '뜨개질', '게임', '보드게임', '캠핑', '낚시', '와인', '커피', '바리스타', '원데이', '클래스', '취미'],
+        '여행&경험': ['여행', '해외', '제주', '부산', '강릉', '경주', '일본', '도쿄', '오사카', '유럽', '미국', '동남아', '비행기', '기차', '호캉스', '휴가', '스카이다이빙', '서핑', '스키', '스노보드', '오로라', '일출', '바다', '섬', '배낭', '경험', '방문'],
+        '마인드셋&내면': ['명상', '감사', '일기', '회고', '마음', '자존감', '여유', '미니멀', '정리', '비우기', '습관', '루틴', '미라클모닝', '아침', '긍정', '내면', '휴식', '디지털디톡스', '기록', '성찰', '평온', '스트레스'],
+        '나눔&환경': ['봉사', '후원', '기부', '나눔', '헌혈', '환경', '제로웨이스트', '텀블러', '플로깅', '재활용', '분리수거', '비건', '채식', '유기견', '유기동물', '보호소', '아름다운가게', '친환경', '에코백']
+      };
+
+      const WEEKDAYS_KO = ['일', '월', '화', '수', '목', '금', '토'];
+      const MONTHS_12 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+
+      function pad2(n) {
+        return String(n).padStart(2, '0');
+      }
+
+      function getTodayStr() {
+        const d = new Date();
+        return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+      }
+
+      function getNowTimeStr() {
+        const d = new Date();
+        return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+      }
+
+      function formatDateKorean(dateStr) {
+        if (!dateStr) return '';
+        const parts = dateStr.split('-').map(Number);
+        const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+        const dow = WEEKDAYS_KO[dt.getDay()] || '';
+        return `${parts[1]}월 ${parts[2]}일 (${dow})`;
+      }
+
+      function formatFullDateKorean(dateStr) {
+        if (!dateStr) return '';
+        const parts = dateStr.split('-').map(Number);
+        const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+        const dow = WEEKDAYS_KO[dt.getDay()] || '';
+        return `${parts[0]}년 ${parts[1]}월 ${parts[2]}일 (${dow})`;
+      }
+
+      function shiftDateByDays(dateStr, deltaDays) {
+        const parts = dateStr.split('-').map(Number);
+        const dt = new Date(parts[0], parts[1] - 1, parts[2] + deltaDays);
+        return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
+      }
+
+      function shiftDateByMonths(dateStr, deltaMonths) {
+        const parts = dateStr.split('-').map(Number);
+        const dt = new Date(parts[0], parts[1] - 1 + deltaMonths, 1);
+        const maxDay = new Date(dt.getFullYear(), dt.getMonth() + 1, 0).getDate();
+        return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(Math.min(parts[2], maxDay))}`;
+      }
+
+      function getWeekDatesForDate(dateStr) {
+        const parts = dateStr.split('-').map(Number);
+        const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+        const mondayOffset = (dt.getDay() + 6) % 7;
+        const monday = new Date(parts[0], parts[1] - 1, parts[2] - mondayOffset);
+        const week = [];
+        for (let i = 0; i < 7; i++) {
+          const cur = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i);
+          week.push(`${cur.getFullYear()}-${pad2(cur.getMonth() + 1)}-${pad2(cur.getDate())}`);
+        }
+        return week;
+      }
+
+      function uid(prefix) {
+        return `${prefix || 'id'}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      }
+
+      function normalizeTagName(raw) {
+        return String(raw || '').trim().replace(/^#+/, '').replace(/\s+/g, '_');
+      }
+
+      function extractTagNamesFromText(text) {
+        if (!text) return [];
+        const matches = text.match(/#([가-힣a-zA-Z0-9_]+)/g) || [];
+        return [...new Set(matches.map(m => m.slice(1)))];
+      }
+
+      function normalizeDateString(raw) {
+        if (!raw) return null;
+        const m = String(raw).trim().match(/^(\d{4})[-./](\d{1,2})[-./](\d{1,2})/);
+        if (!m) return null;
+        const y = Number(m[1]);
+        const mo = Number(m[2]);
+        const d = Number(m[3]);
+        if (y < 1990 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+        const dt = new Date(y, mo - 1, d);
+        if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+        return `${y}-${pad2(mo)}-${pad2(d)}`;
+      }
+
+      function normalizeTimeString(raw) {
+        if (!raw && raw !== 0) return '';
+        const s = String(raw).trim();
+        if (!s) return '';
+        const m = s.match(/^(\d{1,2}):(\d{2})/);
+        if (!m) return '';
+        const hVal = Number(m[1]);
+        const min = Number(m[2]);
+        if (hVal < 0 || hVal > 23 || min < 0 || min > 59) return '';
+        return `${pad2(hVal)}:${pad2(min)}`;
+      }
+
+      function inferYearFromWeekday(month, day, weekdayKo) {
+        const targetIdx = WEEKDAYS_KO.indexOf(weekdayKo);
+        const curYear = new Date().getFullYear();
+        if (targetIdx === -1) return curYear;
+        for (let y = curYear; y >= curYear - 12; y--) {
+          const dt = new Date(y, month - 1, day);
+          if (dt.getMonth() === month - 1 && dt.getDate() === day && dt.getDay() === targetIdx) {
+            return y;
+          }
+        }
+        return curYear;
+      }
+
+      function classifyBucketTextLocally(rawText) {
+        const chunks = rawText
+          .split(/\n|,(?![0-9]{3})|·|•/)
+          .flatMap(part => {
+            const trimmed = part.trim();
+            if (!trimmed) return [];
+            if (trimmed.length > 26 && /하기,\s*|하고\s+/.test(trimmed)) {
+              return trimmed.split(/하기,\s*|(?<=하기)\s+그리고\s+/).map(s => s.trim()).filter(Boolean);
+            }
+            return [trimmed];
+          })
+          .map(s => s.replace(/^[-*·\d.)\]]+\s*/, '').trim())
+          .filter(Boolean);
+
+        return chunks.map(text => {
+          const lower = text.toLowerCase();
+          let bestCat = '건강&체력';
+          let bestScore = 0;
+
+          Object.entries(CATEGORY_KEYWORDS).forEach(([catName, kwList]) => {
+            let score = 0;
+            kwList.forEach(kw => {
+              if (lower.includes(kw)) score += kw.length >= 2 ? 2 : 1;
+            });
+            if (score > bestScore) {
+              bestScore = score;
+              bestCat = catName;
+            }
+          });
+
+          const isDone = /^[✓✔☑]/.test(text) || /완료$/.test(text);
+          const cleanText = text.replace(/^[✓✔☑□☐]\s*/, '').trim();
+          const isRoutineGuess = /매달|매월|주\s*\d+회|매일|꾸준히|루틴|습관/.test(cleanText);
+
+          return {
+            id: uid('stg'),
+            text: cleanText,
+            category: bestCat,
+            done: isDone,
+            isRoutine: isRoutineGuess,
+            needsCheck: false
+          };
+        });
+      }
+
+      // =========================================================================
+      // 3. Gemini API 호출 헬퍼
+      // =========================================================================
+      async function callGeminiApi(apiKey, payload) {
+        const cleanKey = String(apiKey || '').trim();
+        const models = ['gemini-3-flash-preview', 'gemini-3.8-flash', 'gemini-2.5-flash'];
+        let lastError = null;
+
+        for (let i = 0; i < models.length; i++) {
+          const model = models[i];
+          try {
+            const baseUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+            const url = cleanKey ? `${baseUrl}?key=${encodeURIComponent(cleanKey)}` : baseUrl;
+            const res = await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            if (!res.ok) {
+              const errJson = await res.json().catch(() => ({}));
+              const msg = (errJson && errJson.error && errJson.error.message) || `HTTP ${res.status}`;
+              if (!cleanKey && (res.status === 400 || res.status === 401 || res.status === 403)) {
+                throw new Error('API 키가 설정되지 않았습니다. [설정]에서 제미나이 키를 입력해 주세요.');
+              }
+              if (res.status === 404) {
+                lastError = new Error(msg);
+                continue;
+              }
+              throw new Error(msg);
+            }
+            return await res.json();
+          } catch (err) {
+            lastError = err;
+            if (!String(err.message || '').includes('404')) {
+              throw err;
+            }
+          }
+        }
+        throw lastError || new Error('Gemini API 호출에 실패했습니다.');
+      }
+
+      // =========================================================================
+      // 4. 인라인 SVG 아이콘 컴포넌트
+      // =========================================================================
+      function SvgIcon({ name, className = 'w-5 h-5', strokeWidth = 1.9 }) {
+        const p = {
+          className,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round'
+        };
+
+        switch (name) {
+          case 'calendar':
+            return h('svg', p,
+              h('rect', { x: 3, y: 4, width: 18, height: 18, rx: 3 }),
+              h('line', { x1: 16, y1: 2, x2: 16, y2: 6 }),
+              h('line', { x1: 8, y1: 2, x2: 8, y2: 6 }),
+              h('line', { x1: 3, y1: 10, x2: 21, y2: 10 })
+            );
+          case 'chronicle':
+            return h('svg', p,
+              h('rect', { x: 3, y: 3, width: 18, height: 18, rx: 2.5 }),
+              h('line', { x1: 3, y1: 9, x2: 21, y2: 9 }),
+              h('line', { x1: 3, y1: 15, x2: 21, y2: 15 }),
+              h('line', { x1: 9, y1: 3, x2: 9, y2: 21 }),
+              h('line', { x1: 15, y1: 3, x2: 15, y2: 21 })
+            );
+          case 'bucket':
+            return h('svg', p,
+              h('path', { d: 'M9 11l3 3L22 4' }),
+              h('path', { d: 'M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11' })
+            );
+          case 'browse':
+            return h('svg', p,
+              h('circle', { cx: 11, cy: 11, r: 7 }),
+              h('line', { x1: 20, y1: 20, x2: 16.2, y2: 16.2 })
+            );
+          case 'settings':
+            return h('svg', p,
+              h('circle', { cx: 12, cy: 12, r: 3 }),
+              h('path', { d: 'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z' })
+            );
+          case 'plus':
+            return h('svg', p,
+              h('line', { x1: 12, y1: 5, x2: 12, y2: 19 }),
+              h('line', { x1: 5, y1: 12, x2: 19, y2: 12 })
+            );
+          case 'image':
+            return h('svg', p,
+              h('rect', { x: 3, y: 3, width: 18, height: 18, rx: 3 }),
+              h('circle', { cx: 8.5, cy: 8.5, r: 1.5 }),
+              h('polyline', { points: '21 15 16 10 5 21' })
+            );
+          case 'hash':
+            return h('svg', p,
+              h('line', { x1: 4, y1: 9, x2: 20, y2: 9 }),
+              h('line', { x1: 4, y1: 15, x2: 20, y2: 15 }),
+              h('line', { x1: 10, y1: 3, x2: 8, y2: 21 }),
+              h('line', { x1: 16, y1: 3, x2: 14, y2: 21 })
+            );
+          case 'send':
+            return h('svg', p,
+              h('line', { x1: 22, y1: 2, x2: 11, y2: 13 }),
+              h('polygon', { points: '22 2 15 22 11 13 2 9 22 2' })
+            );
+          case 'chevronLeft':
+            return h('svg', p, h('polyline', { points: '15 18 9 12 15 6' }));
+          case 'chevronRight':
+            return h('svg', p, h('polyline', { points: '9 18 15 12 9 6' }));
+          case 'chevronDown':
+            return h('svg', p, h('polyline', { points: '6 9 12 15 18 9' }));
+          case 'chevronUp':
+            return h('svg', p, h('polyline', { points: '18 15 12 9 6 15' }));
+          case 'x':
+            return h('svg', p,
+              h('line', { x1: 18, y1: 6, x2: 6, y2: 18 }),
+              h('line', { x1: 6, y1: 6, x2: 18, y2: 18 })
+            );
+          case 'clock':
+            return h('svg', p,
+              h('circle', { cx: 12, cy: 12, r: 9 }),
+              h('polyline', { points: '12 7 12 12 15 14' })
+            );
+          case 'sparkles':
+            return h('svg', p,
+              h('path', { d: 'M12 3l1.8 4.6L18.5 9l-4.7 1.4L12 15l-1.8-4.6L5.5 9l4.7-1.4L12 3z' }),
+              h('path', { d: 'M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z' })
+            );
+          case 'upload':
+            return h('svg', p,
+              h('path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' }),
+              h('polyline', { points: '17 8 12 3 7 8' }),
+              h('line', { x1: 12, y1: 3, x2: 12, y2: 15 })
+            );
+          case 'download':
+            return h('svg', p,
+              h('path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' }),
+              h('polyline', { points: '7 10 12 15 17 10' }),
+              h('line', { x1: 12, y1: 15, x2: 12, y2: 3 })
+            );
+          case 'key':
+            return h('svg', p,
+              h('circle', { cx: 7.5, cy: 15.5, r: 5.5 }),
+              h('path', { d: 'M21 2l-9.6 9.6' }),
+              h('path', { d: 'M15.5 7.5l3 3L22 7l-3-3' })
+            );
+          case 'check':
+            return h('svg', p, h('polyline', { points: '20 6 9 17 4 12' }));
+          case 'repeat':
+            return h('svg', p,
+              h('polyline', { points: '17 1 21 5 17 9' }),
+              h('path', { d: 'M3 11V9a4 4 0 0 1 4-4h14' }),
+              h('polyline', { points: '7 23 3 19 7 15' }),
+              h('path', { d: 'M21 13v2a4 4 0 0 1-4 4H3' })
+            );
+          default:
+            return null;
+        }
+      }
+
+      // =========================================================================
+      // 5. 메인 애플리케이션 컴포넌트
+      // =========================================================================
+      function App() {
+        const todayStr = useMemo(() => getTodayStr(), []);
+        const curYear = useMemo(() => new Date().getFullYear(), []);
+        const curMonth = useMemo(() => new Date().getMonth() + 1, []);
+
+        const [activeTab, setActiveTab] = useState('timeline');
+
+        // 일기 데이터 (IndexedDB + 메모리 폴백)
+        const [entries, setEntries] = useState([]);
+        const [entriesLoaded, setEntriesLoaded] = useState(false);
+
+        // 연대기 데이터 (최신 연도가 왼쪽, 과거 연도가 오른쪽)
+        const [chronicle, setChronicle] = useState(() => {
+          try {
+            const saved = JSON.parse(safeGetStorage(STORAGE_KEYS.CHRON) || 'null');
+            if (saved && Array.isArray(saved.years)) {
+              return {
+                years: [...new Set(saved.years.map(Number))].sort((a, b) => b - a),
+                cells: saved.cells || {}
+              };
+            }
+          } catch (e) {}
+          return { years: [curYear, curYear - 1], cells: {} };
+        });
+
+        // 버킷리스트 + 루틴 데이터
+        const [bucketData, setBucketData] = useState(() => {
+          try {
+            const saved = JSON.parse(safeGetStorage(STORAGE_KEYS.BUCKET) || 'null');
+            if (saved && Array.isArray(saved.years)) {
+              return {
+                years: [...new Set(saved.years.map(Number))].sort((a, b) => b - a),
+                items: Array.isArray(saved.items)
+                  ? saved.items.map(it => ({
+                      ...it,
+                      isRoutine: Boolean(it.isRoutine),
+                      routineMonths: Array.isArray(it.routineMonths) ? it.routineMonths : []
+                    }))
+                  : []
+              };
+            }
+          } catch (e) {}
+          return { years: [curYear, curYear - 1], items: [] };
+        });
+
+        // 해시태그 목록
+        const [tags, setTags] = useState(() => {
+          try {
+            const saved = JSON.parse(safeGetStorage(STORAGE_KEYS.TAGS) || 'null');
+            if (Array.isArray(saved) && saved.length > 0) {
+              return [...new Set(saved.map(normalizeTagName).filter(Boolean))];
+            }
+          } catch (e) {}
+          return [...DEFAULT_TAGS];
+        });
+
+        // 설정
+        const [settings, setSettings] = useState(() => {
+          try {
+            const saved = JSON.parse(safeGetStorage(STORAGE_KEYS.SETTINGS) || 'null');
+            if (saved && typeof saved === 'object') {
+              return { size: 1, font: 0, theme: 0, bg: '', op: 0.25, ...saved };
+            }
+          } catch (e) {}
+          return { size: 1, font: 0, theme: 0, bg: '', op: 0.25 };
+        });
+
+        const [geminiApiKey, setGeminiApiKey] = useState(() => safeGetStorage(STORAGE_KEYS.GEMINI_KEY) || '');
+
+        const [aiTestState, setAiTestState] = useState(() => {
+          const saved = safeGetStorage(STORAGE_KEYS.GEMINI_KEY) || '';
+          return saved
+            ? { status: 'saved', message: '저장된 API 키가 있습니다. 연결 테스트로 상태를 확인할 수 있습니다.' }
+            : { status: 'idle', message: '' };
+        });
+
+        const [lastBackup, setLastBackup] = useState(() => safeGetStorage(STORAGE_KEYS.LAST_BACKUP) || '');
+
+        // 타임라인 날짜 & 달력 접힘/펼침
+        const [selectedDate, setSelectedDate] = useState(todayStr);
+        const [calYear, setCalYear] = useState(() => Number(todayStr.slice(0, 4)));
+        const [calMonth, setCalMonth] = useState(() => Number(todayStr.slice(5, 7)));
+        const [calExpanded, setCalExpanded] = useState(true);
+
+        // 글쓰기 / 수정 시트
+        const [composerOpen, setComposerOpen] = useState(false);
+        const [editingEntryId, setEditingEntryId] = useState(null);
+        const [draftDate, setDraftDate] = useState(todayStr);
+        const [draftTime, setDraftTime] = useState('');
+        const [draftText, setDraftText] = useState('');
+        const [draftPhotos, setDraftPhotos] = useState([]);
+        const [tagDrawerOpen, setTagDrawerOpen] = useState(false);
+        const [newTagInput, setNewTagInput] = useState('');
+        const [deleteConfirmId, setDeleteConfirmId] = useState(null);
+        const [aiAnalyzingId, setAiAnalyzingId] = useState(null);
+        const composerTextRef = useRef(null);
+
+        // 라이트박스 & 토스트
+        const [lightbox, setLightbox] = useState(null);
+        const [toastMsg, setToastMsg] = useState('');
+        const toastTimerRef = useRef(null);
+
+        const showToast = useCallback((msg) => {
+          setToastMsg(msg);
+          if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+          toastTimerRef.current = setTimeout(() => setToastMsg(''), 2800);
+        }, []);
+
+        // 초기 데이터 로드 & 샘플 데이터 생성
+        useEffect(() => {
+          let mounted = true;
+          (async () => {
+            try {
+              if (navigator.storage && navigator.storage.persist) {
+                navigator.storage.persist().catch(() => {});
+              }
+            } catch (e) {}
+
+            const loaded = await loadEntriesFromIDB();
+            if (!mounted) return;
+
+            const alreadyInit = safeGetStorage(STORAGE_KEYS.INIT_FLAG);
+            if (!alreadyInit && loaded.length === 0) {
+              const parts = todayStr.split('-').map(Number);
+              const lastYearDate = `${parts[0] - 1}-${pad2(parts[1])}-${pad2(parts[2])}`;
+              const sampleEntries = [
+                {
+                  id: uid('ent'),
+                  date: todayStr,
+                  time: '09:30',
+                  text: '오늘부터 나만의 타임라인 일기와 버킷리스트 기록 시작! 틈틈이 생각날 때마다 한 줄씩 남겨보자\n#통찰 #해볼래',
+                  photos: []
+                },
+                {
+                  id: uid('ent'),
+                  date: lastYearDate,
+                  time: '18:20',
+                  text: '작년 오늘도 기분 좋은 산책을 했다. 작은 목표들을 하나씩 이뤄가는 재미가 쏠쏠하다\n#해냄 #버킷리스트',
+                  photos: []
+                }
+              ];
+              await saveEntriesToIDB(sampleEntries);
+              if (!mounted) return;
+              setEntries(sampleEntries);
+
+              setBucketData(prev => prev.items.length > 0 ? prev : {
+                years: [curYear, curYear - 1],
+                items: [
+                  {
+                    id: uid('bk'),
+                    year: curYear,
+                    category: '건강&체력',
+                    text: '주 3회 5km 꾸준히 러닝하기',
+                    done: false,
+                    doneDate: '',
+                    hold: false,
+                    note: '',
+                    isRoutine: true,
+                    routineMonths: [1, 2, 3, 5, 8, curMonth]
+                  },
+                  {
+                    id: uid('bk'),
+                    year: curYear,
+                    category: '공부&자기계발',
+                    text: '매달 인문학·에세이 책 2권 완독하기',
+                    done: false,
+                    doneDate: '',
+                    hold: false,
+                    note: '매달 꾸준히 읽는 습관 유지 중',
+                    isRoutine: true,
+                    routineMonths: [1, 2, 4, 6, 9, 10, 11]
+                  },
+                  {
+                    id: uid('bk'),
+                    year: curYear,
+                    category: '재테크&경제',
+                    text: '매달 비상금 50만 원 자동이체 저축하기',
+                    done: false,
+                    doneDate: '',
+                    hold: false,
+                    note: '',
+                    isRoutine: true,
+                    routineMonths: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, curMonth]
+                  },
+                  {
+                    id: uid('bk'),
+                    year: curYear,
+                    category: '여행&경험',
+                    text: '부모님 모시고 제주도 여행 다녀오기',
+                    done: true,
+                    doneDate: todayStr,
+                    hold: false,
+                    note: '가족 모두 만족했던 시간',
+                    isRoutine: false,
+                    routineMonths: []
+                  },
+                  {
+                    id: uid('bk'),
+                    year: curYear - 1,
+                    category: '여행&경험',
+                    text: '혼자 기차 타고 강릉 바다 보러 다녀오기',
+                    done: true,
+                    doneDate: `${curYear - 1}-09-12`,
+                    hold: false,
+                    note: '파도 소리가 오래 기억에 남았다.',
+                    isRoutine: false,
+                    routineMonths: []
+                  },
+                  {
+                    id: uid('bk'),
+                    year: curYear - 1,
+                    category: '재테크&경제',
+                    text: '비상금 통장 1,000만 원 모으기',
+                    done: false,
+                    doneDate: '',
+                    hold: false,
+                    note: '',
+                    isRoutine: false,
+                    routineMonths: []
+                  }
+                ]
+              });
+
+              setChronicle(prev => Object.keys(prev.cells).length > 0 ? prev : {
+                years: [curYear, curYear - 1],
+                cells: {
+                  [`${curYear}-12`]: ['나만의 일기 & 버킷 앱 시작'],
+                  [`${curYear - 1}-09`]: ['강릉 혼자 여행']
+                }
+              });
+
+              safeSetStorage(STORAGE_KEYS.INIT_FLAG, '1');
+            } else {
+              setEntries(loaded);
+            }
+            setEntriesLoaded(true);
+          })();
+          return () => { mounted = false; };
+        }, [todayStr, curYear, curMonth]);
+
+        // 저장 동기화
+        useEffect(() => {
+          if (!entriesLoaded) return;
+          saveEntriesToIDB(entries);
+        }, [entries, entriesLoaded]);
+
+        useEffect(() => {
+          safeSetStorage(STORAGE_KEYS.CHRON, JSON.stringify(chronicle));
+        }, [chronicle]);
+
+        useEffect(() => {
+          safeSetStorage(STORAGE_KEYS.BUCKET, JSON.stringify(bucketData));
+        }, [bucketData]);
+
+        useEffect(() => {
+          safeSetStorage(STORAGE_KEYS.TAGS, JSON.stringify(tags));
+        }, [tags]);
+
+        useEffect(() => {
+          safeSetStorage(STORAGE_KEYS.GEMINI_KEY, geminiApiKey);
+        }, [geminiApiKey]);
+
+        useEffect(() => {
+          safeSetStorage(STORAGE_KEYS.SETTINGS, JSON.stringify(settings));
+          const sizeObj = FONT_SIZES[settings.size] || FONT_SIZES[1];
+          const fontObj = FONTS[settings.font] || FONTS[0];
+          const themeObj = THEMES[settings.theme] || THEMES[0];
+
+          document.documentElement.style.fontSize = sizeObj.px;
+          document.documentElement.style.setProperty('--app-font', fontObj.css);
+          document.documentElement.style.setProperty('--theme-main', themeObj.main);
+          document.documentElement.style.setProperty('--theme-soft', themeObj.soft);
+          document.documentElement.style.setProperty('--theme-ink', themeObj.ink);
+          document.documentElement.style.setProperty('--theme-border', themeObj.border);
+        }, [settings]);
+
+        const currentTheme = THEMES[settings.theme] || THEMES[0];
+
+        const handleSaveAndTestGeminiKey = useCallback(async (rawKeyInput) => {
+          const trimmed = String(rawKeyInput !== undefined ? rawKeyInput : geminiApiKey).trim();
+          setGeminiApiKey(trimmed);
+          safeSetStorage(STORAGE_KEYS.GEMINI_KEY, trimmed);
+
+          if (!trimmed) {
+            setAiTestState({ status: 'idle', message: 'API 키가 비워졌습니다. 기본 한국어 자동 분류 모드로 작동합니다.' });
+            showToast('API 키가 삭제되었습니다.');
+            return;
+          }
+
+          setAiTestState({ status: 'testing', message: '제미나이 서버와 연결을 확인하는 중...' });
+          try {
+            await callGeminiApi(trimmed, {
+              contents: [{ parts: [{ text: '연결 확인용 응답입니다. OK라고만 답하세요.' }] }]
+            });
+            setAiTestState({
+              status: 'ok',
+              message: '✅ 연결 성공! 제미나이 AI(일기 정신분석 · 글·손글씨 사진 분석)가 활성화되었습니다.'
+            });
+            showToast('제미나이 AI 연결에 성공했습니다!');
+          } catch (err) {
+            setAiTestState({
+              status: 'error',
+              message: `❌ 연결 실패: ${err.message || 'API 키를 다시 확인해 주세요.'}`
+            });
+            showToast('AI 키 연결에 실패했습니다. 안내 메시지를 확인해 주세요.');
+          }
+        }, [geminiApiKey, showToast]);
+
+        const backupOverdue = useMemo(() => {
+          const hasData = entries.length > 0 || bucketData.items.length > 0;
+          if (!hasData) return false;
+          if (!lastBackup) return true;
+          return (Date.now() - new Date(lastBackup).getTime()) / (1000 * 60 * 60 * 24) >= 30;
+        }, [lastBackup, entries.length, bucketData.items.length]);
+
+        const jumpToTimelineDate = useCallback((dateStr) => {
+          if (!dateStr) return;
+          setSelectedDate(dateStr);
+          setCalYear(Number(dateStr.slice(0, 4)));
+          setCalMonth(Number(dateStr.slice(5, 7)));
+          setActiveTab('timeline');
+        }, []);
+
+        const openNewComposer = () => {
+          setEditingEntryId(null);
+          setDraftDate(selectedDate);
+          setDraftTime(selectedDate === todayStr ? getNowTimeStr() : '');
+          setDraftText('');
+          setDraftPhotos([]);
+          setTagDrawerOpen(false);
+          setDeleteConfirmId(null);
+          setComposerOpen(true);
+          setTimeout(() => {
+            if (composerTextRef.current) composerTextRef.current.focus();
+          }, 60);
+        };
+
+        const openEditComposer = (entry) => {
+          setEditingEntryId(entry.id);
+          setDraftDate(entry.date);
+          setDraftTime(entry.time || '');
+          setDraftText(entry.text || '');
+          setDraftPhotos(entry.photos || []);
+          setTagDrawerOpen(false);
+          setDeleteConfirmId(null);
+          setComposerOpen(true);
+        };
+
+        const handleComposerPhotoAdd = async (e) => {
+          const files = Array.from(e.target.files || []);
+          e.target.value = '';
+          if (files.length === 0) return;
+
+          let skipped = 0;
+          const converted = [];
+          for (let i = 0; i < files.length; i++) {
+            const jpeg = await resizeImageFileToJpeg(files[i], 1024, 0.8);
+            if (jpeg) converted.push(jpeg);
+            else skipped++;
+          }
+          if (converted.length > 0) setDraftPhotos(prev => [...prev, ...converted]);
+          if (skipped > 0) showToast(`지원하지 않는 형식의 사진 ${skipped}장은 건너뛰었습니다.`);
+        };
+
+        // 해시태그 클릭 시 자동으로 줄바꿈(Enter) 후 다음 줄에 입력
+        const handleInsertTagToDraft = (tagName) => {
+          const formatted = `#${normalizeTagName(tagName)}`;
+          setDraftText(prev => {
+            const trimmed = prev.trimEnd();
+            return trimmed ? `${trimmed}\n${formatted} ` : `${formatted} `;
+          });
+          setTimeout(() => {
+            const el = composerTextRef.current;
+            if (el) {
+              el.focus();
+              const len = el.value.length;
+              el.setSelectionRange(len, len);
+            }
+          }, 30);
+        };
+
+        const handleAddNewTagSubmit = (e) => {
+          e.preventDefault();
+          const clean = normalizeTagName(newTagInput);
+          if (!clean) return;
+          if (!tags.includes(clean)) {
+            setTags(prev => [...prev, clean]);
+          }
+          handleInsertTagToDraft(clean);
+          setNewTagInput('');
+        };
+
+        const handleSaveEntry = () => {
+          const trimmedText = draftText.trim();
+          if (!trimmedText && draftPhotos.length === 0) {
+            showToast('내용이나 사진을 입력해 주세요.');
+            return;
+          }
+
+          const foundTags = extractTagNamesFromText(trimmedText);
+          if (foundTags.length > 0) {
+            setTags(prev => [...new Set([...prev, ...foundTags])]);
+          }
+
+          if (editingEntryId) {
+            setEntries(prev => prev.map(ent =>
+              ent.id === editingEntryId
+                ? { ...ent, date: draftDate, time: draftTime, text: trimmedText, photos: draftPhotos }
+                : ent
+            ));
+            showToast('일기가 수정되었습니다.');
+          } else {
+            setEntries(prev => [...prev, {
+              id: uid('ent'),
+              date: draftDate,
+              time: draftTime,
+              text: trimmedText,
+              photos: draftPhotos
+            }]);
+            showToast('기록이 저장되었습니다.');
+          }
+
+          setComposerOpen(false);
+          setEditingEntryId(null);
+        };
+
+        const handleDeleteEntry = (id) => {
+          if (deleteConfirmId !== id) {
+            setDeleteConfirmId(id);
+            return;
+          }
+          setEntries(prev => prev.filter(e => e.id !== id));
+          setComposerOpen(false);
+          setEditingEntryId(null);
+          setDeleteConfirmId(null);
+          showToast('일기가 삭제되었습니다.');
+        };
+
+        // 일기 내용에 대한 제미나이 정신분석 실행 및 새 기록 생성
+        const runDiaryPsychoanalysis = useCallback(async (targetEntry) => {
+          const diaryBody = String((targetEntry && targetEntry.text) || '').trim();
+          if (!diaryBody) {
+            showToast('분석할 일기 글 내용이 없습니다.');
+            return;
+          }
+          if (aiAnalyzingId) {
+            showToast('이미 다른 일기를 분석하고 있습니다. 잠시만 기다려 주세요.');
+            return;
+          }
+
+          setAiAnalyzingId(targetEntry.id);
+          try {
+            const sysPrompt = `당신은 따뜻하고 통찰력 있는 심리상담가이자 정신분석가입니다.
+사용자가 작성한 일기를 읽고, 표면적인 사건 너머에 있는 핵심 감정, 무의식적 욕구와 방어기제, 그리고 내면의 강점을 깊이 있고 공감 어린 시선으로 분석해 주세요.
+
+[작성 규칙]
+1. 판단하거나 훈계하지 말고, 내담자의 마음을 깊이 이해하는 따뜻하고 정중한 한국어 해요체로 작성하세요.
+2. 모바일 타임라인 말풍선 카드에서 읽기 편하도록 아래 3개의 소제목으로 구성하세요:
+🫧 핵심 감정과 마음의 결
+🔍 무의식적 욕구와 마음의 움직임
+🌱 내면의 강점과 다정한 제언
+3. 전체 길이는 공백 포함 350~550자 내외로 간결하면서도 여운이 남게 작성하세요.`;
+
+            const data = await callGeminiApi(geminiApiKey, {
+              contents: [{ parts: [{ text: `다음 일기를 읽고 정신분석적 관점에서 마음을 읽어주세요:\n\n${diaryBody}` }] }],
+              systemInstruction: { parts: [{ text: sysPrompt }] }
+            });
+
+            const analysisText = (
+              data &&
+              data.candidates &&
+              data.candidates[0] &&
+              data.candidates[0].content &&
+              data.candidates[0].content.parts &&
+              data.candidates[0].content.parts[0] &&
+              data.candidates[0].content.parts[0].text
+            ) ? data.candidates[0].content.parts[0].text.trim() : '';
+
+            if (!analysisText) {
+              throw new Error('AI 분석 응답이 비어 있습니다.');
+            }
+
+            const nowTime = getNowTimeStr();
+            let replyTime = '';
+            if (targetEntry.date === todayStr) {
+              replyTime = targetEntry.time && nowTime < targetEntry.time ? targetEntry.time : nowTime;
+            } else {
+              replyTime = targetEntry.time || '';
+            }
+
+            const aiEntry = {
+              id: uid('ent'),
+              date: targetEntry.date,
+              time: replyTime,
+              text: analysisText,
+              photos: [],
+              isAiAnalysis: true
+            };
+
+            setEntries(prev => [...prev, aiEntry]);
+            showToast('제미나이의 정신분석 기록이 새 카드로 남겨졌습니다.');
+          } catch (err) {
+            showToast(`AI 정신분석 실패: ${err.message || 'API 키 연결 상태를 확인해 주세요.'}`);
+          } finally {
+            setAiAnalyzingId(null);
+          }
+        }, [aiAnalyzingId, geminiApiKey, todayStr, showToast]);
+
+        // 글쓰기 창에서 저장과 동시에 AI 정신분석 요청
+        const handleSaveAndAnalyzeDraft = () => {
+          const trimmedText = draftText.trim();
+          if (!trimmedText) {
+            showToast('먼저 분석할 일기 내용을 적어주세요.');
+            return;
+          }
+
+          const foundTags = extractTagNamesFromText(trimmedText);
+          if (foundTags.length > 0) {
+            setTags(prev => [...new Set([...prev, ...foundTags])]);
+          }
+
+          let savedEntry;
+          if (editingEntryId) {
+            savedEntry = {
+              id: editingEntryId,
+              date: draftDate,
+              time: draftTime,
+              text: trimmedText,
+              photos: draftPhotos
+            };
+            setEntries(prev => prev.map(ent => (ent.id === editingEntryId ? { ...ent, ...savedEntry } : ent)));
+          } else {
+            savedEntry = {
+              id: uid('ent'),
+              date: draftDate,
+              time: draftTime,
+              text: trimmedText,
+              photos: draftPhotos
+            };
+            setEntries(prev => [...prev, savedEntry]);
+          }
+
+          setComposerOpen(false);
+          setEditingEntryId(null);
+          runDiaryPsychoanalysis(savedEntry);
+        };
+
+        const navTabs = [
+          { id: 'timeline', label: '타임라인', icon: 'calendar' },
+          { id: 'chronicle', label: '연대기', icon: 'chronicle' },
+          { id: 'bucket', label: '버킷리스트', icon: 'bucket' },
+          { id: 'browse', label: '모아보기', icon: 'browse' },
+          { id: 'settings', label: '설정', icon: 'settings', badge: backupOverdue }
+        ];
+
+        return h('div', { className: 'min-h-screen w-full flex justify-center bg-[#EFECE6]' },
+          h('div', { className: 'w-full sm:max-w-[440px] h-[100dvh] bg-[#FAF8F5] sm:shadow-xl sm:border-x sm:border-[#E2DBD0] flex flex-col relative overflow-hidden' },
+
+            // 메인 탭 콘텐츠
+            h('div', { className: 'flex-1 overflow-hidden flex flex-col relative' },
+              activeTab === 'timeline' && h(TimelineTab, {
+                entries,
+                selectedDate,
+                setSelectedDate,
+                calYear,
+                setCalYear,
+                calMonth,
+                setCalMonth,
+                calExpanded,
+                setCalExpanded,
+                todayStr,
+                theme: currentTheme,
+                settings,
+                onOpenNew: openNewComposer,
+                onOpenEdit: openEditComposer,
+                onOpenPhoto: (src, date) => setLightbox({ src, date }),
+                aiAnalyzingId,
+                onAnalyzeEntry: runDiaryPsychoanalysis
+              }),
+              activeTab === 'chronicle' && h(ChronicleTab, {
+                chronicle,
+                setChronicle,
+                curYear,
+                theme: currentTheme,
+                showToast
+              }),
+              activeTab === 'bucket' && h(BucketTab, {
+                bucketData,
+                setBucketData,
+                curYear,
+                curMonth,
+                todayStr,
+                geminiApiKey,
+                aiTestState,
+                onTestGeminiKey: handleSaveAndTestGeminiKey,
+                theme: currentTheme,
+                showToast
+              }),
+              activeTab === 'browse' && h(BrowseTab, {
+                entries,
+                setEntries,
+                tags,
+                setTags,
+                todayStr,
+                theme: currentTheme,
+                onJumpToDate: jumpToTimelineDate,
+                onOpenPhoto: (src, date) => setLightbox({ src, date }),
+                showToast
+              }),
+              activeTab === 'settings' && h(SettingsTab, {
+                entries,
+                setEntries,
+                chronicle,
+                setChronicle,
+                bucketData,
+                setBucketData,
+                tags,
+                setTags,
+                settings,
+                setSettings,
+                geminiApiKey,
+                aiTestState,
+                onTestGeminiKey: handleSaveAndTestGeminiKey,
+                lastBackup,
+                setLastBackup,
+                backupOverdue,
+                todayStr,
+                theme: currentTheme,
+                showToast
+              })
+            ),
+
+            // 하단 5단 네비게이션
+            h('nav', { className: 'shrink-0 bg-white border-t border-[#E6E0D6] px-1.5 py-1.5 flex items-center justify-around z-20' },
+              navTabs.map(tab => {
+                const active = activeTab === tab.id;
+                return h('button', {
+                  key: tab.id,
+                  onClick: () => setActiveTab(tab.id),
+                  className: 'relative flex-1 flex flex-col items-center justify-center py-1 rounded-2xl transition-colors',
+                  style: active ? { backgroundColor: currentTheme.soft, color: currentTheme.ink } : { color: '#7A7368' }
+                },
+                  h('div', { className: 'relative' },
+                    h(SvgIcon, { name: tab.icon, className: 'w-5 h-5', strokeWidth: active ? 2.3 : 1.8 }),
+                    tab.badge && h('span', { className: 'absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-red-500 ring-2 ring-white' })
+                  ),
+                  h('span', { className: `text-[11px] mt-0.5 ${active ? 'font-bold' : 'font-medium'}` }, tab.label)
+                );
+              })
+            ),
+
+            // 글쓰기 / 수정 바텀 시트
+            composerOpen && h('div', { className: 'absolute inset-0 z-40 bg-black/45 flex flex-col justify-end' },
+              h('div', { className: 'flex-1', onClick: () => setComposerOpen(false) }),
+              h('div', { className: 'bg-white rounded-t-3xl shadow-2xl border-t border-[#E6E0D6] p-4 space-y-3 max-h-[88%] flex flex-col' },
+                h('div', { className: 'flex items-center justify-between' },
+                  h('span', { className: 'text-xs font-bold text-[#6E685F]' }, editingEntryId ? '일기 수정하기' : '새 기록 남기기'),
+                  h('div', { className: 'flex items-center gap-2' },
+                    editingEntryId && h('button', {
+                      type: 'button',
+                      onClick: () => handleDeleteEntry(editingEntryId),
+                      className: `px-2.5 py-1 rounded-lg text-xs font-bold transition ${
+                        deleteConfirmId === editingEntryId ? 'bg-red-600 text-white' : 'bg-red-50 text-red-600'
+                      }`
+                    }, deleteConfirmId === editingEntryId ? '한 번 더 눌러 삭제 확정' : '삭제'),
+                    h('button', {
+                      type: 'button',
+                      onClick: () => setComposerOpen(false),
+                      className: 'p-1.5 rounded-full text-[#6E685F] hover:bg-[#F3EFE8]'
+                    }, h(SvgIcon, { name: 'x', className: 'w-4 h-4' }))
+                  )
+                ),
+
+                draftPhotos.length > 0 && h('div', { className: 'flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar' },
+                  draftPhotos.map((src, idx) =>
+                    h('div', { key: idx, className: 'relative w-16 h-16 rounded-xl overflow-hidden border border-[#E2DBD0] shrink-0' },
+                      h('img', { src, alt: '', className: 'w-full h-full object-cover' }),
+                      h('button', {
+                        type: 'button',
+                        onClick: () => setDraftPhotos(prev => prev.filter((_, i) => i !== idx)),
+                        className: 'absolute top-1 right-1 w-5 h-5 rounded-full bg-black/70 text-white flex items-center justify-center'
+                      }, h(SvgIcon, { name: 'x', className: 'w-3 h-3' }))
+                    )
+                  )
+                ),
+
+                h('textarea', {
+                  ref: composerTextRef,
+                  value: draftText,
+                  onChange: (e) => setDraftText(e.target.value),
+                  rows: 4,
+                  placeholder: '지금 떠오르는 생각이나 순간을 편하게 남겨보세요...',
+                  className: 'w-full resize-none border-0 focus:outline-none text-[16px] leading-relaxed text-[#26231F] placeholder-[#A8A095]'
+                }),
+
+                h('div', { className: 'flex items-center gap-2 pt-2 border-t border-[#F0ECE4] text-xs text-[#6E685F]' },
+                  h('span', { className: 'font-semibold text-[#3B3630]' }, formatDateKorean(draftDate)),
+                  h('label', { className: 'inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#F5F2EC] cursor-pointer' },
+                    h(SvgIcon, { name: 'clock', className: 'w-3.5 h-3.5' }),
+                    h('input', {
+                      type: 'time',
+                      value: draftTime,
+                      onChange: (e) => setDraftTime(e.target.value),
+                      className: 'bg-transparent text-xs font-medium text-[#26231F] focus:outline-none'
+                    })
+                  ),
+                  draftTime && h('button', {
+                    type: 'button',
+                    onClick: () => setDraftTime(''),
+                    className: 'text-[11px] text-[#8E867B] underline'
+                  }, '시간 지움')
+                ),
+
+                tagDrawerOpen && h('div', { className: 'bg-[#FAF8F5] border border-[#E6E0D6] rounded-2xl p-2.5 space-y-2' },
+                  h('div', { className: 'flex flex-wrap gap-1.5 max-h-24 overflow-y-auto thin-scroll' },
+                    tags.map(t =>
+                      h('button', {
+                        key: t,
+                        type: 'button',
+                        onClick: () => handleInsertTagToDraft(t),
+                        className: 'px-2.5 py-1 rounded-full text-xs font-semibold bg-white border border-[#E2DBD0] text-[#4A443C] active:scale-95'
+                      }, `#${t}`)
+                    )
+                  ),
+                  h('form', { onSubmit: handleAddNewTagSubmit, className: 'flex items-center gap-1.5' },
+                    h('input', {
+                      type: 'text',
+                      value: newTagInput,
+                      onChange: (e) => setNewTagInput(e.target.value),
+                      placeholder: '새 태그 이름 입력',
+                      className: 'flex-1 bg-white border border-[#DCD5C9] rounded-xl px-3 py-1.5 text-[16px] focus:outline-none'
+                    }),
+                    h('button', {
+                      type: 'submit',
+                      className: 'px-3 py-2 rounded-xl font-bold text-xs shrink-0',
+                      style: { backgroundColor: currentTheme.main, color: currentTheme.ink }
+                    }, '+ 추가')
+                  )
+                ),
+
+                h('div', { className: 'flex items-center justify-between pt-1' },
+                  h('div', { className: 'flex items-center gap-2' },
+                    h('label', { className: 'p-2.5 rounded-xl bg-[#F5F2EC] hover:bg-[#ECE6DC] text-[#4A443C] cursor-pointer active:scale-95 transition' },
+                      h(SvgIcon, { name: 'image', className: 'w-5 h-5' }),
+                      h('input', {
+                        type: 'file',
+                        accept: 'image/*',
+                        multiple: true,
+                        className: 'hidden',
+                        onChange: handleComposerPhotoAdd
+                      })
+                    ),
+                    h('button', {
+                      type: 'button',
+                      onClick: () => setTagDrawerOpen(v => !v),
+                      className: 'p-2.5 rounded-xl transition active:scale-95',
+                      style: tagDrawerOpen
+                        ? { backgroundColor: currentTheme.soft, color: currentTheme.ink }
+                        : { backgroundColor: '#F5F2EC', color: '#4A443C' }
+                    }, h(SvgIcon, { name: 'hash', className: 'w-5 h-5' })),
+                    h('button', {
+                      type: 'button',
+                      onClick: handleSaveAndAnalyzeDraft,
+                      disabled: Boolean(aiAnalyzingId),
+                      className: 'px-3 py-2.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition active:scale-95 disabled:opacity-50',
+                      style: { backgroundColor: currentTheme.soft, color: currentTheme.ink, border: `1px solid ${currentTheme.border}` },
+                      title: '일기를 저장하고 제미나이 정신분석 기록 남기기'
+                    },
+                      h(SvgIcon, { name: 'sparkles', className: 'w-4 h-4' }),
+                      h('span', null, 'AI 분석')
+                    )
+                  ),
+                  h('button', {
+                    type: 'button',
+                    onClick: handleSaveEntry,
+                    className: 'w-11 h-11 rounded-full flex items-center justify-center shadow-md active:scale-95 transition',
+                    style: { backgroundColor: currentTheme.main, color: currentTheme.ink },
+                    title: '저장하기'
+                  }, h(SvgIcon, { name: 'send', className: 'w-5 h-5', strokeWidth: 2.2 }))
+                )
+              )
+            ),
+
+            // 라이트박스
+            lightbox && h('div', { className: 'absolute inset-0 z-50 bg-black/90 flex flex-col justify-between p-4' },
+              h('div', { className: 'flex items-center justify-between text-white' },
+                h('span', { className: 'text-xs font-medium' }, formatFullDateKorean(lightbox.date)),
+                h('button', {
+                  onClick: () => setLightbox(null),
+                  className: 'p-2 rounded-full bg-white/15 text-white'
+                }, h(SvgIcon, { name: 'x', className: 'w-5 h-5' }))
+              ),
+              h('div', { className: 'flex-1 flex items-center justify-center overflow-hidden my-2' },
+                h('img', { src: lightbox.src, alt: '', className: 'max-w-full max-h-full object-contain rounded-xl' })
+              ),
+              h('div', { className: 'flex justify-center' },
+                h('button', {
+                  onClick: () => {
+                    const targetDate = lightbox.date;
+                    setLightbox(null);
+                    jumpToTimelineDate(targetDate);
+                  },
+                  className: 'px-4 py-2 rounded-full text-xs font-bold shadow',
+                  style: { backgroundColor: currentTheme.main, color: currentTheme.ink }
+                }, '해당 날짜 일기 보기')
+              )
+            ),
+
+            // 토스트
+            toastMsg && h('div', {
+              className: 'absolute bottom-20 left-1/2 -translate-x-1/2 z-50 bg-[#26231F]/92 text-white text-xs font-medium px-4 py-2.5 rounded-full shadow-lg whitespace-nowrap pointer-events-none'
+            }, toastMsg)
+          )
+        );
+      }
+
+      // =========================================================================
+      // TAB 1: 타임라인
+      // =========================================================================
+      function TimelineTab({
+        entries, selectedDate, setSelectedDate, calYear, setCalYear, calMonth, setCalMonth,
+        calExpanded, setCalExpanded, todayStr, theme, settings,
+        onOpenNew, onOpenEdit, onOpenPhoto, aiAnalyzingId, onAnalyzeEntry
+      }) {
+        const datesWithEntries = useMemo(() => {
+          const set = new Set();
+          entries.forEach(e => set.add(e.date));
+          return set;
+        }, [entries]);
+
+        const dayEntries = useMemo(() => {
+          return entries
+            .filter(e => e.date === selectedDate)
+            .sort((a, b) => (a.time || '99:99').localeCompare(b.time || '99:99'));
+        }, [entries, selectedDate]);
+
+        const monthCalendarDays = useMemo(() => {
+          const firstDay = new Date(calYear, calMonth - 1, 1).getDay();
+          const mondayOffset = (firstDay + 6) % 7;
+          const daysInMonth = new Date(calYear, calMonth, 0).getDate();
+          const cells = [];
+          for (let i = 0; i < mondayOffset; i++) cells.push(null);
+          for (let d = 1; d <= daysInMonth; d++) {
+            cells.push(`${calYear}-${pad2(calMonth)}-${pad2(d)}`);
+          }
+          return cells;
+        }, [calYear, calMonth]);
+
+        const currentWeekDays = useMemo(() => getWeekDatesForDate(selectedDate), [selectedDate]);
+
+        const moveMonth = (delta) => {
+          let ny = calYear;
+          let nm = calMonth + delta;
+          if (nm < 1) { nm = 12; ny--; }
+          if (nm > 12) { nm = 1; ny++; }
+          setCalYear(ny);
+          setCalMonth(nm);
+        };
+
+        const moveWeek = (deltaWeeks) => {
+          const nextDate = shiftDateByDays(selectedDate, deltaWeeks * 7);
+          setSelectedDate(nextDate);
+          setCalYear(Number(nextDate.slice(0, 4)));
+          setCalMonth(Number(nextDate.slice(5, 7)));
+        };
+
+        const handleSelectDate = (dateStr) => {
+          setSelectedDate(dateStr);
+          setCalYear(Number(dateStr.slice(0, 4)));
+          setCalMonth(Number(dateStr.slice(5, 7)));
+        };
+
+        const renderHighlightedText = (text) => {
+          if (!text) return null;
+          const parts = text.split(/(#[가-힣a-zA-Z0-9_]+)/g);
+          return parts.map((part, i) => {
+            if (part.startsWith('#')) {
+              return h('span', { key: i, className: 'font-bold', style: { color: theme.ink } }, part);
+            }
+            return h(Fragment, { key: i }, part);
+          });
+        };
+
+        const displayCells = calExpanded ? monthCalendarDays : currentWeekDays;
+
+        return h('div', { className: 'flex-1 flex flex-col overflow-hidden relative' },
+          // 상단 접이식 달력 헤더
+          h('div', { className: 'bg-white border-b border-[#E6E0D6] px-4 pt-3 pb-2.5 shrink-0 z-10' },
+            h('div', { className: 'flex items-center justify-between' },
+              h('button', {
+                onClick: () => setCalExpanded(v => !v),
+                className: 'flex items-center gap-1.5 text-left',
+                title: calExpanded ? '접어서 이번 주만 보기' : '펼쳐서 한 달 전체 보기'
+              },
+                h('span', { className: 'text-[11px] font-semibold text-[#8C8478]' }, `${selectedDate.slice(0, 4)}년`),
+                h('span', { className: 'text-base font-bold text-[#26231F]' }, formatDateKorean(selectedDate)),
+                h(SvgIcon, { name: calExpanded ? 'chevronUp' : 'chevronDown', className: 'w-4 h-4 text-[#7A7368]' })
+              ),
+              h('div', { className: 'flex items-center gap-1' },
+                selectedDate !== todayStr && h('button', {
+                  onClick: () => handleSelectDate(todayStr),
+                  className: 'px-2.5 py-1 rounded-full text-xs font-bold mr-1',
+                  style: { backgroundColor: theme.soft, color: theme.ink }
+                }, '오늘'),
+                h('button', {
+                  onClick: () => (calExpanded ? moveMonth(-1) : moveWeek(-1)),
+                  className: 'p-1.5 rounded-lg hover:bg-[#F5F2EC] text-[#5C554B]'
+                }, h(SvgIcon, { name: 'chevronLeft', className: 'w-4 h-4' })),
+                h('span', { className: 'text-xs font-bold text-[#4A443C] px-1' }, calExpanded ? `${calMonth}월` : '이번 주'),
+                h('button', {
+                  onClick: () => (calExpanded ? moveMonth(1) : moveWeek(1)),
+                  className: 'p-1.5 rounded-lg hover:bg-[#F5F2EC] text-[#5C554B]'
+                }, h(SvgIcon, { name: 'chevronRight', className: 'w-4 h-4' }))
+              )
+            ),
+
+            h('div', { className: 'mt-2.5 select-none' },
+              h('div', { className: 'grid grid-cols-7 text-center text-[11px] font-semibold text-[#8C8478] mb-1' },
+                ['월', '화', '수', '목', '금', '토', '일'].map((w, idx) =>
+                  h('div', { key: w, className: idx === 6 ? 'text-red-400' : idx === 5 ? 'text-blue-400' : '' }, w)
+                )
+              ),
+              h('div', { className: 'grid grid-cols-7 gap-y-1 text-center' },
+                displayCells.map((dateStr, idx) => {
+                  if (!dateStr) return h('div', { key: `empty_${idx}`, className: 'h-8' });
+                  const dayNum = Number(dateStr.slice(8, 10));
+                  const isSelected = dateStr === selectedDate;
+                  const isToday = dateStr === todayStr;
+                  const hasEntry = datesWithEntries.has(dateStr);
+
+                  return h('button', {
+                    key: dateStr,
+                    onClick: () => handleSelectDate(dateStr),
+                    className: 'h-8 flex flex-col items-center justify-center relative'
+                  },
+                    h('span', {
+                      className: `w-7 h-7 rounded-full flex items-center justify-center text-xs transition ${
+                        isSelected
+                          ? 'font-bold shadow-xs'
+                          : isToday
+                          ? 'font-bold underline'
+                          : 'text-[#26231F] hover:bg-[#F5F2EC]'
+                      }`,
+                      style: isSelected ? { backgroundColor: theme.main, color: theme.ink } : {}
+                    }, dayNum),
+                    h('span', {
+                      className: `w-1 h-1 rounded-full mt-0.5 ${hasEntry ? '' : 'opacity-0'}`,
+                      style: { backgroundColor: isSelected ? theme.ink : '#8C8478' }
+                    })
+                  );
+                })
+              )
+            )
+          ),
+
+          // 본문 말풍선 타임라인
+          h('div', { className: 'flex-1 overflow-y-auto relative thin-scroll' },
+            settings.bg && h('div', {
+              className: 'fixed sm:absolute inset-0 bg-cover bg-center pointer-events-none',
+              style: { backgroundImage: `url(${settings.bg})`, opacity: settings.op !== undefined ? settings.op : 0.25 }
+            }),
+            h('div', { className: 'relative z-10 p-4 pb-24 space-y-3 min-h-full' },
+              dayEntries.length === 0
+                ? h('div', { className: 'h-60 flex flex-col items-center justify-center text-center text-[#8C8478] space-y-2' },
+                    h('div', { className: 'w-12 h-12 rounded-2xl bg-white/80 border border-[#E6E0D6] flex items-center justify-center' },
+                      h(SvgIcon, { name: 'calendar', className: 'w-5 h-5 text-[#9E9689]' })
+                    ),
+                    h('p', { className: 'text-sm font-medium' }, '이 날에 남겨진 기록이 없어요'),
+                    h('p', { className: 'text-xs' }, '우측 하단 + 버튼을 눌러 첫 기록을 남겨보세요')
+                  )
+                : dayEntries.map(entry =>
+                    h('div', { key: entry.id, className: 'flex items-end gap-2' },
+                      h('div', { className: 'w-10 shrink-0 text-right pb-1' },
+                        entry.time
+                          ? h('span', { className: 'text-[11px] font-medium text-[#7A7368] bg-white/85 px-1.5 py-0.5 rounded-md' }, entry.time)
+                          : h('span', { className: 'inline-block w-full' })
+                      ),
+                      h('div', {
+                        onClick: () => onOpenEdit(entry),
+                        className: `flex-1 rounded-2xl rounded-bl-sm p-3.5 shadow-xs border cursor-pointer active:scale-[0.99] transition space-y-2.5 ${
+                          entry.isAiAnalysis ? 'bg-[#FDFBF7]/95' : 'bg-white/95 border-[#E8E2D7]'
+                        }`,
+                        style: entry.isAiAnalysis ? { borderColor: theme.border } : {}
+                      },
+                        entry.isAiAnalysis && h('div', { className: 'flex items-center justify-between pb-1.5 border-b border-[#EFECE6]' },
+                          h('span', {
+                            className: 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold',
+                            style: { backgroundColor: theme.soft, color: theme.ink }
+                          },
+                            h(SvgIcon, { name: 'sparkles', className: 'w-3 h-3' }),
+                            h('span', null, '제미나이 AI 정신분석')
+                          )
+                        ),
+
+                        entry.text && h('p', { className: 'text-sm leading-relaxed text-[#26231F] whitespace-pre-line break-words' },
+                          renderHighlightedText(entry.text)
+                        ),
+
+                        entry.photos && entry.photos.length > 0 && h('div', {
+                          className: `grid gap-1.5 ${entry.photos.length === 1 ? 'grid-cols-1' : 'grid-cols-2'}`
+                        },
+                          entry.photos.map((photoSrc, pIdx) =>
+                            h('div', {
+                              key: pIdx,
+                              onClick: (e) => {
+                                e.stopPropagation();
+                                onOpenPhoto(photoSrc, entry.date);
+                              },
+                              className: 'rounded-xl overflow-hidden border border-[#EFECE6] bg-[#FAF8F5] aspect-square max-h-56'
+                            }, h('img', { src: photoSrc, alt: '', className: 'w-full h-full object-cover' }))
+                          )
+                        ),
+
+                        !entry.isAiAnalysis && entry.text && h('div', { className: 'flex justify-end pt-0.5' },
+                          h('button', {
+                            type: 'button',
+                            onClick: (e) => {
+                              e.stopPropagation();
+                              onAnalyzeEntry(entry);
+                            },
+                            disabled: Boolean(aiAnalyzingId),
+                            className: 'inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold transition active:scale-95 disabled:opacity-50',
+                            style: { backgroundColor: theme.soft, color: theme.ink }
+                          },
+                            h(SvgIcon, { name: 'sparkles', className: 'w-3 h-3' }),
+                            h('span', null, aiAnalyzingId === entry.id ? '정신분석 중...' : 'AI 분석')
+                          )
+                        )
+                      )
+                    )
+                  ),
+
+              aiAnalyzingId && h('div', { className: 'flex items-end gap-2' },
+                h('div', { className: 'w-10 shrink-0' }),
+                h('div', {
+                  className: 'flex-1 bg-white/95 rounded-2xl rounded-bl-sm p-3.5 shadow-xs border flex items-center gap-2 text-xs font-bold',
+                  style: { borderColor: theme.border, color: theme.ink }
+                },
+                  h(SvgIcon, { name: 'sparkles', className: 'w-4 h-4 animate-pulse shrink-0' }),
+                  h('span', null, '제미나이가 일기를 읽고 정신분석 기록을 작성하고 있어요...')
+                )
+              )
+            )
+          ),
+
+          // 우측 하단 + 버튼
+          h('button', {
+            onClick: onOpenNew,
+            className: 'absolute bottom-5 right-5 z-20 w-14 h-14 rounded-full shadow-lg flex items-center justify-center active:scale-95 transition',
+            style: { backgroundColor: theme.main, color: theme.ink },
+            title: '일기 쓰기'
+          }, h(SvgIcon, { name: 'plus', className: 'w-7 h-7', strokeWidth: 2.4 }))
+        );
+      }
+
+      // =========================================================================
+      // TAB 2: 연대기 (왼쪽: 최신 연도 -> 오른쪽: 과거 연도)
+      // =========================================================================
+      function ChronicleTab({ chronicle, setChronicle, curYear, theme, showToast }) {
+        const [editingCell, setEditingCell] = useState(null);
+        const [cellText, setCellText] = useState('');
+        const [editingYear, setEditingYear] = useState(null);
+        const [yearInputVal, setYearInputVal] = useState('');
+
+        const years = useMemo(() => {
+          const list = [...new Set([...(chronicle.years || []), curYear].map(Number))].filter(Boolean);
+          return list.sort((a, b) => b - a);
+        }, [chronicle.years, curYear]);
+
+        const handleAddYear = () => {
+          const minY = years.length > 0 ? Math.min(...years) : curYear;
+          const maxY = years.length > 0 ? Math.max(...years) : curYear;
+          const candidate = !years.includes(maxY + 1) && maxY < curYear ? maxY + 1 : minY - 1;
+          setChronicle(prev => ({
+            ...prev,
+            years: [...new Set([...prev.years, candidate])].sort((a, b) => b - a)
+          }));
+          showToast(`${candidate}년 열이 추가되었습니다.`);
+        };
+
+        const openYearEdit = (y) => {
+          setEditingYear(y);
+          setYearInputVal(String(y));
+        };
+
+        const commitYearEdit = (e) => {
+          e.preventDefault();
+          const nextY = parseInt(yearInputVal, 10);
+          if (!nextY || nextY < 1950 || nextY > 2100) {
+            showToast('1950~2100 사이의 올바른 연도를 입력하세요.');
+            return;
+          }
+          if (nextY !== editingYear) {
+            if (years.includes(nextY)) {
+              showToast('이미 존재하는 연도입니다.');
+              return;
+            }
+            setChronicle(prev => {
+              const nextYears = prev.years.map(y => (y === editingYear ? nextY : y)).sort((a, b) => b - a);
+              const nextCells = { ...prev.cells };
+              for (let m = 1; m <= 12; m++) {
+                const oldK = `${editingYear}-${pad2(m)}`;
+                const newK = `${nextY}-${pad2(m)}`;
+                if (nextCells[oldK]) {
+                  nextCells[newK] = nextCells[oldK];
+                  delete nextCells[oldK];
+                }
+              }
+              return { years: nextYears, cells: nextCells };
+            });
+            showToast(`${editingYear}년이 ${nextY}년으로 변경되었습니다.`);
+          }
+          setEditingYear(null);
+        };
+
+        const openCellEditor = (year, month) => {
+          const key = `${year}-${pad2(month)}`;
+          const existing = chronicle.cells[key] || [];
+          setEditingCell({ year, month, key });
+          setCellText(existing.join('\n'));
+        };
+
+        const saveCellEditor = () => {
+          if (!editingCell) return;
+          const lines = cellText.split('\n').map(s => s.trim()).filter(Boolean);
+          setChronicle(prev => {
+            const nextCells = { ...prev.cells };
+            if (lines.length === 0) delete nextCells[editingCell.key];
+            else nextCells[editingCell.key] = lines;
+            return { ...prev, cells: nextCells };
+          });
+          setEditingCell(null);
+          showToast('연대기가 저장되었습니다.');
+        };
+
+        return h('div', { className: 'flex-1 flex flex-col overflow-hidden bg-[#FAF8F5]' },
+          h('div', { className: 'bg-white border-b border-[#E6E0D6] px-4 py-3 flex items-center justify-between shrink-0' },
+            h('div', null,
+              h('h2', { className: 'text-base font-bold text-[#26231F]' }, '연대기'),
+              h('p', { className: 'text-[11px] text-[#8C8478]' }, '왼쪽이 최신 연도입니다 · 연도 숫자를 누르면 수정됩니다')
+            ),
+            h('button', {
+              onClick: handleAddYear,
+              className: 'px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1',
+              style: { backgroundColor: theme.soft, color: theme.ink }
+            },
+              h(SvgIcon, { name: 'plus', className: 'w-3.5 h-3.5' }),
+              h('span', null, '연도 추가')
+            )
+          ),
+
+          h('div', { className: 'flex-1 overflow-auto thin-scroll' },
+            h('table', { className: 'border-collapse w-full text-left' },
+              h('thead', null,
+                h('tr', null,
+                  h('th', { className: 'sticky top-0 left-0 z-30 bg-[#F3EFE8] border-b border-r border-[#E2DBD0] w-14 min-w-[56px] p-2.5 text-center text-xs font-bold text-[#5C554B]' }, '월'),
+                  years.map(y =>
+                    h('th', {
+                      key: y,
+                      onClick: () => openYearEdit(y),
+                      className: 'sticky top-0 z-20 bg-[#F7F4EE] border-b border-r border-[#E2DBD0] min-w-[126px] p-2.5 text-center text-xs font-bold text-[#26231F] cursor-pointer hover:bg-[#EFEAE0]'
+                    }, `${y}년`)
+                  )
+                )
+              ),
+              h('tbody', null,
+                MONTHS_12.map(m =>
+                  h('tr', { key: m, className: 'border-b border-[#E8E2D7]' },
+                    h('td', { className: 'sticky left-0 z-10 bg-[#F7F4EE] border-r border-[#E2DBD0] p-2 text-center text-xs font-bold text-[#5C554B]' }, `${m}월`),
+                    years.map(y => {
+                      const key = `${y}-${pad2(m)}`;
+                      const list = chronicle.cells[key] || [];
+                      return h('td', {
+                        key,
+                        onClick: () => openCellEditor(y, m),
+                        className: 'align-top p-2 border-r border-[#EFECE6] bg-white hover:bg-[#FDFBF7] cursor-pointer min-h-[54px] h-14'
+                      },
+                        list.length === 0
+                          ? h('span', { className: 'text-[11px] text-[#D8D2C7]' }, '—')
+                          : h('div', { className: 'space-y-1' },
+                              list.map((kw, i) =>
+                                h('div', { key: i, className: 'text-xs text-[#26231F] leading-snug break-words' }, `· ${kw}`)
+                              )
+                            )
+                      );
+                    })
+                  )
+                )
+              )
+            )
+          ),
+
+          editingCell && h('div', { className: 'absolute inset-0 z-40 bg-black/45 flex flex-col justify-end' },
+            h('div', { className: 'flex-1', onClick: () => setEditingCell(null) }),
+            h('div', { className: 'bg-white rounded-t-3xl p-4 space-y-3 shadow-2xl' },
+              h('div', { className: 'flex items-center justify-between' },
+                h('span', { className: 'text-sm font-bold text-[#26231F]' }, `${editingCell.year}년 ${editingCell.month}월 주요 기록`),
+                h('button', { onClick: () => setEditingCell(null), className: 'p-1 text-[#7A7368]' },
+                  h(SvgIcon, { name: 'x', className: 'w-4 h-4' })
+                )
+              ),
+              h('p', { className: 'text-xs text-[#8C8478]' }, '한 줄에 하나씩 짧은 키워드를 입력해 주세요.'),
+              h('textarea', {
+                autoFocus: true,
+                rows: 5,
+                value: cellText,
+                onChange: (e) => setCellText(e.target.value),
+                placeholder: '예)\n새 직장 첫 출근\n제주도 가족 여행',
+                className: 'w-full rounded-2xl bg-[#FAF8F5] border border-[#E2DBD0] p-3 text-[16px] leading-relaxed focus:outline-none'
+              }),
+              h('button', {
+                onClick: saveCellEditor,
+                className: 'w-full py-3 rounded-2xl text-xs font-bold',
+                style: { backgroundColor: theme.main, color: theme.ink }
+              }, '저장하기')
+            )
+          ),
+
+          editingYear !== null && h('div', { className: 'absolute inset-0 z-40 bg-black/45 flex items-center justify-center p-4' },
+            h('form', { onSubmit: commitYearEdit, className: 'bg-white rounded-3xl p-5 w-full max-w-xs space-y-3 shadow-xl' },
+              h('h3', { className: 'text-sm font-bold text-[#26231F]' }, '연도 수정'),
+              h('p', { className: 'text-xs text-[#8C8478]' }, '해당 열에 입력된 1~12월 내용도 함께 이동합니다.'),
+              h('input', {
+                type: 'number',
+                autoFocus: true,
+                value: yearInputVal,
+                onChange: (e) => setYearInputVal(e.target.value),
+                className: 'w-full rounded-xl bg-[#FAF8F5] border border-[#DCD5C9] px-3 py-2 text-[16px] font-bold'
+              }),
+              h('div', { className: 'flex gap-2' },
+                h('button', {
+                  type: 'button',
+                  onClick: () => setEditingYear(null),
+                  className: 'flex-1 py-2 rounded-xl bg-[#F3EFE8] text-xs font-semibold text-[#5C554B]'
+                }, '취소'),
+                h('button', {
+                  type: 'submit',
+                  className: 'flex-1 py-2 rounded-xl text-xs font-bold',
+                  style: { backgroundColor: theme.main, color: theme.ink }
+                }, '변경')
+              )
+            )
+          )
+        );
+      }
+
+      // =========================================================================
+      // TAB 3: 버킷리스트 (1. 추가하기 / 2. 연도별 비교 / 3. 루틴 표)
+      // =========================================================================
+      function BucketTab({
+        bucketData, setBucketData, curYear, curMonth, todayStr,
+        geminiApiKey, aiTestState, onTestGeminiKey,
+        theme, showToast
+      }) {
+        const [subView, setSubView] = useState('add');
+        const [aiPanelOpen, setAiPanelOpen] = useState(false);
+        const [localKeyDraft, setLocalKeyDraft] = useState(geminiApiKey);
+        const [bulkText, setBulkText] = useState('');
+        const [photoPreview, setPhotoPreview] = useState('');
+        const [photoBase64, setPhotoBase64] = useState('');
+        const [photoMime, setPhotoMime] = useState('image/jpeg');
+        const [aiLoading, setAiLoading] = useState(false);
+
+        useEffect(() => {
+          setLocalKeyDraft(geminiApiKey);
+        }, [geminiApiKey]);
+
+        const [staging, setStaging] = useState([]);
+        const [targetYear, setTargetYear] = useState(curYear);
+        const [newYearStr, setNewYearStr] = useState('');
+        const reviewSectionRef = useRef(null);
+
+        const [detailItem, setDetailItem] = useState(null);
+        const [carryModalOpen, setCarryModalOpen] = useState(false);
+        const [carryFromYear, setCarryFromYear] = useState(curYear - 1);
+        const [carryToYear, setCarryToYear] = useState(curYear);
+        const [routinePickerOpen, setRoutinePickerOpen] = useState(false);
+
+        const sortedYears = useMemo(() => {
+          const ys = new Set([...(bucketData.years || []), curYear]);
+          return [...ys].map(Number).filter(Boolean).sort((a, b) => b - a);
+        }, [bucketData.years, curYear]);
+
+        const catNames = useMemo(() => BUCKET_CATEGORIES.map(c => c.name), []);
+
+        const currentYearItems = useMemo(() => {
+          return bucketData.items.filter(it => Number(it.year) === curYear);
+        }, [bucketData.items, curYear]);
+
+        const routineItems = useMemo(() => {
+          return currentYearItems.filter(it => Boolean(it.isRoutine));
+        }, [currentYearItems]);
+
+        const routineMonthStats = useMemo(() => {
+          const total = routineItems.length;
+          const doneThisMonth = routineItems.filter(it => (it.routineMonths || []).includes(curMonth)).length;
+          const rate = total > 0 ? Math.round((doneThisMonth / total) * 100) : 0;
+          return { total, doneThisMonth, rate };
+        }, [routineItems, curMonth]);
+
+        const toggleRoutineTarget = (itemId) => {
+          setBucketData(prev => ({
+            ...prev,
+            items: prev.items.map(it => {
+              if (it.id !== itemId) return it;
+              const nextIsRoutine = !it.isRoutine;
+              return {
+                ...it,
+                isRoutine: nextIsRoutine,
+                routineMonths: Array.isArray(it.routineMonths) ? it.routineMonths : []
+              };
+            })
+          }));
+        };
+
+        const toggleRoutineMonth = (itemId, monthNum) => {
+          setBucketData(prev => ({
+            ...prev,
+            items: prev.items.map(it => {
+              if (it.id !== itemId) return it;
+              const curMonths = Array.isArray(it.routineMonths) ? it.routineMonths : [];
+              const exists = curMonths.includes(monthNum);
+              const nextMonths = exists
+                ? curMonths.filter(m => m !== monthNum)
+                : [...curMonths, monthNum].sort((a, b) => a - b);
+              return {
+                ...it,
+                isRoutine: true,
+                routineMonths: nextMonths
+              };
+            })
+          }));
+        };
+
+        const handleAddYear = (rawVal) => {
+          const y = parseInt(rawVal, 10);
+          if (!y || y < 2000 || y > 2100) {
+            showToast('2000~2100 사이의 연도를 입력해 주세요.');
+            return;
+          }
+          setBucketData(prev => ({
+            ...prev,
+            years: [...new Set([...prev.years, y])].sort((a, b) => b - a)
+          }));
+          setTargetYear(y);
+          setNewYearStr('');
+          showToast(`${y}년이 추가되었습니다.`);
+        };
+
+        const handleClassifyText = async () => {
+          const raw = bulkText.trim();
+          if (!raw) {
+            showToast('먼저 하고 싶은 일을 입력창에 적어주세요.');
+            return;
+          }
+
+          const key = (geminiApiKey || '').trim();
+          if (!key) {
+            const localItems = classifyBucketTextLocally(raw);
+            setStaging(prev => [...prev, ...localItems]);
+            showToast(`${localItems.length}개 목표가 나누어 분류되었습니다. 아래에서 확인·수정해 주세요!`);
+            setTimeout(() => {
+              if (reviewSectionRef.current) {
+                reviewSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+              }
+            }, 80);
+            return;
+          }
+
+          setAiLoading(true);
+          try {
+            const sysPrompt = `당신은 한국어 버킷리스트 분류 도우미입니다.
+사용자가 자유롭게 적은 글(문장, 쉼표, 줄바꿈 혼합)을 개별 목표로 나누고 반드시 다음 8개 고정 카테고리 중 하나로 분류하세요:
+[${catNames.join(', ')}]
+사용자가 쓴 원래 말투를 그대로 살리고, 쓰지 않은 목표는 절대 만들지 마세요.
+매달 반복 실천하는 습관성 목표면 isRoutine을 true로 설정하세요.`;
+
+            const data = await callGeminiApi(key, {
+              contents: [{ parts: [{ text: `다음 글을 개별 버킷리스트로 나누어 분류해 주세요:\n\n${raw}` }] }],
+              systemInstruction: { parts: [{ text: sysPrompt }] },
+              generationConfig: {
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: 'ARRAY',
+                  items: {
+                    type: 'OBJECT',
+                    properties: {
+                      text: { type: 'STRING' },
+                      category: { type: 'STRING', enum: catNames },
+                      done: { type: 'BOOLEAN' },
+                      isRoutine: { type: 'BOOLEAN' }
+                    },
+                    required: ['text', 'category']
+                  }
+                }
+              }
+            });
+
+            const rawJson = (data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts && data.candidates[0].content.parts[0] && data.candidates[0].content.parts[0].text) || '[]';
+            const parsed = JSON.parse(rawJson);
+
+            const added = parsed.map(p => ({
+              id: uid('stg'),
+              text: String(p.text || '').trim(),
+              category: catNames.includes(p.category) ? p.category : catNames[0],
+              done: Boolean(p.done),
+              isRoutine: Boolean(p.isRoutine),
+              needsCheck: false
+            })).filter(i => i.text);
+
+            if (added.length === 0) throw new Error('EMPTY');
+            setStaging(prev => [...prev, ...added]);
+            showToast(`제미나이 AI가 ${added.length}개 목표를 나누어 분류했습니다!`);
+          } catch (err) {
+            const fallbackItems = classifyBucketTextLocally(raw);
+            setStaging(prev => [...prev, ...fallbackItems]);
+            showToast(`AI 연결 오류로 기본 분류기를 사용해 ${fallbackItems.length}개 목표를 정리했습니다.`);
+          } finally {
+            setAiLoading(false);
+            setTimeout(() => {
+              if (reviewSectionRef.current) {
+                reviewSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+              }
+            }, 80);
+          }
+        };
+
+        const handlePhotoPick = (e) => {
+          const file = e.target.files && e.target.files[0];
+          e.target.value = '';
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = (ev) => {
+            const dataUrl = ev.target.result;
+            setPhotoPreview(dataUrl);
+            setPhotoBase64(dataUrl.slice(dataUrl.indexOf(',') + 1));
+            setPhotoMime(file.type || 'image/jpeg');
+          };
+          reader.readAsDataURL(file);
+        };
+
+        const handleClassifyPhoto = async () => {
+          if (!photoBase64) {
+            showToast('먼저 메모나 다이어리 사진을 선택해 주세요.');
+            return;
+          }
+          const key = (geminiApiKey || '').trim();
+          if (!key) {
+            setAiPanelOpen(true);
+            showToast('사진 글자 읽기를 쓰려면 위 [AI 키 설정]에서 무료 제미나이 키를 입력해 주세요.');
+            return;
+          }
+
+          setAiLoading(true);
+          try {
+            const sysPrompt = `당신은 손글씨 메모, 다이어리, 엑셀 캡처 이미지에서 버킷리스트를 읽는 AI입니다.
+반드시 다음 8개 고정 카테고리 중 하나로만 분류하세요: [${catNames.join(', ')}].
+1. 사용자가 쓴 원래 말투를 살리고, 없는 목표는 지어내지 마세요.
+2. 취소선이나 체크 표시가 있으면 done:true로 표시하세요.
+3. 읽기 어려운 글자는 지어내지 말고 needsCheck:true로 표시하세요.`;
+
+            const data = await callGeminiApi(key, {
+              contents: [{
+                parts: [
+                  { text: '이 사진에 적힌 버킷리스트 항목을 읽어 분류해 주세요.' },
+                  { inlineData: { mimeType: photoMime, data: photoBase64 } }
+                ]
+              }],
+              systemInstruction: { parts: [{ text: sysPrompt }] },
+              generationConfig: {
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: 'ARRAY',
+                  items: {
+                    type: 'OBJECT',
+                    properties: {
+                      text: { type: 'STRING' },
+                      category: { type: 'STRING', enum: catNames },
+                      done: { type: 'BOOLEAN' },
+                      needsCheck: { type: 'BOOLEAN' }
+                    },
+                    required: ['text', 'category']
+                  }
+                }
+              }
+            });
+
+            const rawJson = (data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts && data.candidates[0].content.parts[0] && data.candidates[0].content.parts[0].text) || '[]';
+            const parsed = JSON.parse(rawJson);
+
+            const added = parsed.map(p => ({
+              id: uid('stg'),
+              text: String(p.text || '').trim(),
+              category: catNames.includes(p.category) ? p.category : catNames[0],
+              done: Boolean(p.done),
+              isRoutine: false,
+              needsCheck: Boolean(p.needsCheck)
+            })).filter(i => i.text);
+
+            setStaging(prev => [...prev, ...added]);
+            showToast(`사진에서 ${added.length}개 목표를 읽어 분류했습니다!`);
+            setTimeout(() => {
+              if (reviewSectionRef.current) {
+                reviewSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+              }
+            }, 80);
+          } catch (err) {
+            setAiPanelOpen(true);
+            showToast(`사진 읽기 실패: ${err.message || 'API 키를 확인해 주세요.'}`);
+          } finally {
+            setAiLoading(false);
+          }
+        };
+
+        const handleSaveStaging = () => {
+          const valid = staging.filter(s => s.text.trim());
+          if (valid.length === 0) {
+            showToast('저장할 목표 내용이 없습니다.');
+            return;
+          }
+          const newItems = valid.map(s => ({
+            id: uid('bk'),
+            year: targetYear,
+            category: s.category,
+            text: s.text.trim(),
+            done: s.done,
+            doneDate: s.done ? todayStr : '',
+            hold: false,
+            note: '',
+            isRoutine: targetYear === curYear ? Boolean(s.isRoutine) : false,
+            routineMonths: [],
+            needsCheck: false
+          }));
+          setBucketData(prev => ({
+            years: [...new Set([...prev.years, targetYear])].sort((a, b) => b - a),
+            items: [...prev.items, ...newItems]
+          }));
+          setStaging([]);
+          setBulkText('');
+          setPhotoPreview('');
+          setPhotoBase64('');
+          setSubView('compare');
+          showToast(`${targetYear}년에 ${newItems.length}개의 목표가 저장되었습니다!`);
+        };
+
+        const toggleBucketDone = (id) => {
+          setBucketData(prev => ({
+            ...prev,
+            items: prev.items.map(it => {
+              if (it.id !== id) return it;
+              const nextDone = !it.done;
+              return {
+                ...it,
+                done: nextDone,
+                doneDate: nextDone ? (it.doneDate || todayStr) : ''
+              };
+            })
+          }));
+        };
+
+        const stagingSummary = useMemo(() => {
+          if (staging.length === 0) return '';
+          const map = {};
+          staging.forEach(s => { map[s.category] = (map[s.category] || 0) + 1; });
+          const detail = Object.entries(map).map(([k, v]) => `${k} ${v}개`).join(', ');
+          return `총 ${staging.length}개 · ${detail}`;
+        }, [staging]);
+
+        const openCarryModal = () => {
+          if (sortedYears.length >= 2) {
+            setCarryToYear(sortedYears[0]);
+            setCarryFromYear(sortedYears[1]);
+          }
+          setCarryModalOpen(true);
+        };
+
+        const executeCarryOver = () => {
+          if (carryFromYear === carryToYear) {
+            showToast('서로 다른 연도를 선택해 주세요.');
+            return;
+          }
+          const uncompleted = bucketData.items.filter(it => it.year === carryFromYear && !it.done && !it.hold);
+          const existing = new Set(bucketData.items.filter(it => it.year === carryToYear).map(it => it.text.trim()));
+          let count = 0;
+          const additions = [];
+          uncompleted.forEach(it => {
+            if (!existing.has(it.text.trim())) {
+              additions.push({
+                id: uid('bk'),
+                year: carryToYear,
+                category: it.category,
+                text: it.text,
+                done: false,
+                doneDate: '',
+                hold: false,
+                note: '',
+                isRoutine: false,
+                routineMonths: [],
+                needsCheck: false
+              });
+              count++;
+            }
+          });
+          if (additions.length > 0) {
+            setBucketData(prev => ({ ...prev, items: [...prev.items, ...additions] }));
+          }
+          setCarryModalOpen(false);
+          showToast(count > 0 ? `${carryToYear}년으로 ${count}개를 가져왔습니다.` : '가져올 새 미완료 항목이 없습니다.');
+        };
+
+        return h('div', { className: 'flex-1 flex flex-col overflow-hidden bg-[#FAF8F5] font-serif-bucket relative' },
+          // 상단 서브탭 전환 헤더
+          h('div', { className: 'bg-[#FDFBF7] border-b border-[#D8D2C7] px-3.5 py-2.5 flex items-center justify-between gap-2 shrink-0' },
+            h('h2', { className: 'text-sm font-bold text-[#2C2A27] shrink-0' }, '버킷리스트'),
+            h('div', { className: 'flex bg-[#EFEAE0] p-0.5 rounded-xl border border-[#D8D2C7] text-[11px]' },
+              h('button', {
+                onClick: () => setSubView('add'),
+                className: `px-2.5 py-1 rounded-lg font-bold transition ${subView === 'add' ? 'bg-[#2C2A27] text-[#FAF8F5]' : 'text-[#6E685F]'}`
+              }, '1. 추가하기'),
+              h('button', {
+                onClick: () => setSubView('compare'),
+                className: `px-2.5 py-1 rounded-lg font-bold transition ${subView === 'compare' ? 'bg-[#2C2A27] text-[#FAF8F5]' : 'text-[#6E685F]'}`
+              }, '2. 연도별 비교'),
+              h('button', {
+                onClick: () => setSubView('routine'),
+                className: `px-2.5 py-1 rounded-lg font-bold transition flex items-center gap-1 ${subView === 'routine' ? 'bg-[#2C2A27] text-[#FAF8F5]' : 'text-[#6E685F]'}`
+              },
+                h('span', null, '3. 루틴'),
+                routineItems.length > 0 && h('span', {
+                  className: `text-[10px] px-1 rounded ${subView === 'routine' ? 'bg-white/20 text-white' : 'bg-[#E2DBD0] text-[#4A443C]'}`
+                }, routineItems.length)
+              )
+            )
+          ),
+
+          // 서브뷰 1: 추가하기
+          subView === 'add' && h('div', { className: 'flex-1 overflow-y-auto p-4 pb-12 space-y-4 thin-scroll' },
+            // AI 상태 바
+            h('div', { className: 'bg-white border border-[#D8D2C7] rounded-2xl p-3 space-y-2.5 shadow-2xs' },
+              h('div', { className: 'flex items-center justify-between gap-2' },
+                h('div', { className: 'flex items-center gap-1.5 min-w-0' },
+                  h('span', {
+                    className: `w-2 h-2 rounded-full shrink-0 ${
+                      aiTestState.status === 'ok' ? 'bg-emerald-500' :
+                      aiTestState.status === 'error' ? 'bg-red-500' :
+                      geminiApiKey ? 'bg-amber-400' : 'bg-[#B8B0A4]'
+                    }`
+                  }),
+                  h('span', { className: 'text-xs font-bold text-[#2C2A27] truncate' },
+                    aiTestState.status === 'ok'
+                      ? '제미나이 AI 연결됨 (글·사진 분석)'
+                      : geminiApiKey
+                      ? '제미나이 AI 키 입력됨'
+                      : '기본 자동 분류 모드 (AI 키 미입력)'
+                  )
+                ),
+                h('button', {
+                  onClick: () => setAiPanelOpen(v => !v),
+                  className: 'px-2.5 py-1 rounded-xl bg-[#F5F1E9] hover:bg-[#EAE3D5] border border-[#D8D2C7] text-[11px] font-bold text-[#2C2A27] shrink-0 flex items-center gap-1'
+                },
+                  h(SvgIcon, { name: 'key', className: 'w-3.5 h-3.5' }),
+                  h('span', null, aiPanelOpen ? '닫기' : 'AI 키 설정')
+                )
+              ),
+              aiPanelOpen && h('div', { className: 'pt-2.5 border-t border-[#EFEAE0] space-y-2 text-xs' },
+                h('p', { className: 'text-[11px] text-[#6E685F] leading-relaxed' },
+                  'Google AI Studio(',
+                  h('strong', null, 'aistudio.google.com'),
+                  ')에서 발급받은 무료 키(',
+                  h('code', null, 'AIza...'),
+                  ')를 넣고 ',
+                  h('strong', null, '[저장·테스트]'),
+                  '를 눌러주세요.'
+                ),
+                h('div', { className: 'flex gap-1.5' },
+                  h('input', {
+                    type: 'text',
+                    value: localKeyDraft,
+                    onChange: (e) => setLocalKeyDraft(e.target.value),
+                    placeholder: 'AIzaSy... 키 붙여넣기',
+                    className: 'flex-1 bg-[#FAF8F5] border border-[#D8D2C7] rounded-xl px-3 py-2 text-[16px] text-[#2C2A27] focus:outline-none'
+                  }),
+                  h('button', {
+                    type: 'button',
+                    onClick: () => onTestGeminiKey(localKeyDraft),
+                    disabled: aiTestState.status === 'testing',
+                    className: 'px-3 py-2 rounded-xl bg-[#2C2A27] text-white font-bold shrink-0 disabled:opacity-50'
+                  }, aiTestState.status === 'testing' ? '확인 중...' : '저장·테스트')
+                ),
+                aiTestState.message && h('div', {
+                  className: `p-2.5 rounded-xl text-[11px] font-semibold leading-snug ${
+                    aiTestState.status === 'ok'
+                      ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                      : aiTestState.status === 'error'
+                      ? 'bg-red-50 text-red-700 border border-red-200'
+                      : 'bg-[#FAF8F5] text-[#5C554B] border border-[#E6E0D6]'
+                  }`
+                }, aiTestState.message)
+              )
+            ),
+
+            // 글로 한 번에 적기
+            h('div', { className: 'bg-white border border-[#D8D2C7] rounded-2xl p-3.5 space-y-2.5 shadow-2xs' },
+              h('div', { className: 'flex items-center justify-between' },
+                h('span', { className: 'text-xs font-bold text-[#2C2A27]' }, '하고 싶은 일 한 번에 적기'),
+                h('span', { className: 'text-[11px] text-[#8C8478]' }, '줄바꿈·쉼표·문장 모두 가능')
+              ),
+              h('textarea', {
+                rows: 4,
+                value: bulkText,
+                onChange: (e) => setBulkText(e.target.value),
+                placeholder: '예) 주 3회 러닝하기, 비상금 1,000만 원 모으기, 부모님 모시고 제주도 여행 가기, 책 20권 완독하기',
+                className: 'w-full rounded-xl bg-[#FAF8F5] border border-[#D8D2C7] p-3 text-[16px] leading-relaxed focus:outline-none'
+              }),
+              h('button', {
+                onClick: handleClassifyText,
+                disabled: aiLoading,
+                className: 'w-full py-2.5 rounded-xl bg-[#2C2A27] text-[#FAF8F5] text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-50'
+              },
+                h(SvgIcon, { name: 'sparkles', className: 'w-4 h-4' }),
+                h('span', null, aiLoading ? 'AI가 나누고 분류하는 중...' : '자동으로 나누고 분류하기')
+              )
+            ),
+
+            // 손글씨/캡처 사진 올리기
+            h('div', { className: 'bg-white border border-[#D8D2C7] rounded-2xl p-3.5 space-y-2.5 shadow-2xs' },
+              h('span', { className: 'text-xs font-bold text-[#2C2A27] block' }, '손글씨 · 다이어리 · 엑셀 캡처 사진 올리기'),
+              photoPreview && h('div', { className: 'relative rounded-xl overflow-hidden border border-[#D8D2C7] max-h-40 flex justify-center bg-[#FAF8F5]' },
+                h('img', { src: photoPreview, alt: '', className: 'max-h-40 object-contain' }),
+                h('button', {
+                  onClick: () => { setPhotoPreview(''); setPhotoBase64(''); },
+                  className: 'absolute top-2 right-2 p-1 rounded-full bg-black/70 text-white'
+                }, h(SvgIcon, { name: 'x', className: 'w-3.5 h-3.5' }))
+              ),
+              h('div', { className: 'grid grid-cols-2 gap-2 text-xs' },
+                h('label', { className: 'py-2 rounded-xl bg-[#FAF8F5] border border-[#D8D2C7] font-bold text-[#4A443C] text-center cursor-pointer' },
+                  '사진 선택',
+                  h('input', { type: 'file', accept: 'image/*', className: 'hidden', onChange: handlePhotoPick })
+                ),
+                h('button', {
+                  onClick: handleClassifyPhoto,
+                  disabled: aiLoading,
+                  className: 'py-2 rounded-xl bg-[#2C2A27] text-white font-bold disabled:opacity-50'
+                }, aiLoading ? '읽는 중...' : 'AI로 사진 읽기')
+              )
+            ),
+
+            // 분류 결과 확인 및 수정 칸
+            h('div', { ref: reviewSectionRef, className: 'bg-white border-2 border-[#D8D2C7] rounded-2xl p-4 space-y-3 shadow-xs' },
+              h('div', { className: 'flex items-center justify-between border-b border-[#EFEAE0] pb-2' },
+                h('div', null,
+                  h('h3', { className: 'text-sm font-bold text-[#2C2A27]' }, '분류 결과 확인 및 수정'),
+                  h('p', { className: 'text-[11px] text-[#6E685F] mt-0.5' },
+                    stagingSummary || '위에서 글을 적고 분류하면 여기에 항목별로 나뉘어 표시됩니다.'
+                  )
+                ),
+                h('button', {
+                  onClick: () => setStaging(prev => [...prev, { id: uid('stg'), text: '', category: catNames[0], done: false, isRoutine: false, needsCheck: false }]),
+                  className: 'px-2.5 py-1 rounded-lg bg-[#F5F1E9] border border-[#D8D2C7] text-[11px] font-bold text-[#2C2A27] shrink-0'
+                }, '+ 항목 추가')
+              ),
+
+              staging.length === 0
+                ? h('div', { className: 'py-6 text-center text-xs text-[#9E9689] bg-[#FAF8F5] rounded-xl border border-dashed border-[#D8D2C7]' },
+                    '아직 분류된 목표가 없습니다.',
+                    h('br'),
+                    '목표를 적고 ',
+                    h('strong', null, '[자동으로 나누고 분류하기]'),
+                    '를 눌러보세요.'
+                  )
+                : h('div', { className: 'space-y-2.5' },
+                    staging.map((item, idx) => {
+                      const catMeta = BUCKET_CATEGORIES.find(c => c.name === item.category) || BUCKET_CATEGORIES[0];
+                      return h('div', {
+                        key: item.id,
+                        className: `p-3 rounded-xl bg-[#FAF8F5] border space-y-2 ${item.needsCheck ? 'border-amber-400' : 'border-[#D8D2C7]'}`
+                      },
+                        h('div', { className: 'flex items-center justify-between gap-1.5 flex-wrap' },
+                          h('div', { className: 'flex items-center gap-1.5' },
+                            h('span', { className: 'text-[11px] font-bold text-[#8C8478]' }, `${idx + 1}.`),
+                            h('select', {
+                              value: item.category,
+                              onChange: (e) => setStaging(prev => prev.map(s => s.id === item.id ? { ...s, category: e.target.value } : s)),
+                              className: 'text-xs font-bold rounded-lg px-2 py-1 border focus:outline-none',
+                              style: { backgroundColor: catMeta.bg, borderColor: catMeta.border, color: catMeta.text }
+                            }, catNames.map(c => h('option', { key: c, value: c }, c)))
+                          ),
+                          h('div', { className: 'flex items-center gap-1' },
+                            item.needsCheck && h('button', {
+                              onClick: () => setStaging(prev => prev.map(s => s.id === item.id ? { ...s, needsCheck: false } : s)),
+                              className: 'text-[10px] font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-800'
+                            }, '확인 필요'),
+                            targetYear === curYear && h('button', {
+                              onClick: () => setStaging(prev => prev.map(s => s.id === item.id ? { ...s, isRoutine: !s.isRoutine } : s)),
+                              className: `text-[10px] font-bold px-2 py-0.5 rounded border ${
+                                item.isRoutine
+                                  ? 'bg-[#2C2A27] text-[#FAF8F5] border-[#2C2A27]'
+                                  : 'bg-white border-[#D8D2C7] text-[#6E685F]'
+                              }`,
+                              title: '3. 루틴 표에 연동하기'
+                            }, item.isRoutine ? '↻ 루틴ON' : '루틴'),
+                            h('button', {
+                              onClick: () => setStaging(prev => prev.map(s => s.id === item.id ? { ...s, done: !s.done } : s)),
+                              className: `text-[10px] font-bold px-2 py-0.5 rounded ${item.done ? 'bg-emerald-100 text-emerald-800' : 'bg-white border border-[#D8D2C7] text-[#6E685F]'}`
+                            }, item.done ? '✓ 완료' : '미완료'),
+                            h('button', {
+                              onClick: () => setStaging(prev => prev.filter(s => s.id !== item.id)),
+                              className: 'p-1 text-[#8C8478] hover:text-red-600'
+                            }, h(SvgIcon, { name: 'x', className: 'w-3.5 h-3.5' }))
+                          )
+                        ),
+                        h('input', {
+                          type: 'text',
+                          value: item.text,
+                          onChange: (e) => setStaging(prev => prev.map(s => s.id === item.id ? { ...s, text: e.target.value, needsCheck: false } : s)),
+                          placeholder: '목표 내용을 수정할 수 있습니다',
+                          className: 'w-full bg-white border border-[#E6E0D6] rounded-lg px-2.5 py-1.5 text-[16px] text-[#2C2A27]'
+                        })
+                      );
+                    })
+                  ),
+
+              h('div', { className: 'pt-2.5 border-t border-[#E6E0D6] space-y-2.5' },
+                h('div', { className: 'flex items-center justify-between gap-2' },
+                  h('span', { className: 'text-xs font-bold text-[#6E685F]' }, '저장할 연도 (최신순)'),
+                  h('form', {
+                    onSubmit: (e) => { e.preventDefault(); handleAddYear(newYearStr); },
+                    className: 'flex items-center gap-1'
+                  },
+                    h('input', {
+                      type: 'number',
+                      value: newYearStr,
+                      onChange: (e) => setNewYearStr(e.target.value),
+                      placeholder: '새 연도',
+                      className: 'w-20 bg-[#FAF8F5] border border-[#D8D2C7] rounded-lg px-2 py-1 text-xs'
+                    }),
+                    h('button', { type: 'submit', className: 'px-2 py-1 rounded-lg bg-[#EFEAE0] text-[11px] font-bold text-[#2C2A27]' }, '+ 추가')
+                  )
+                ),
+                h('div', { className: 'flex flex-wrap gap-1.5' },
+                  sortedYears.map(y =>
+                    h('button', {
+                      key: y,
+                      onClick: () => setTargetYear(y),
+                      className: `px-3 py-1 rounded-xl text-xs font-bold border ${targetYear === y ? 'bg-[#2C2A27] text-white border-[#2C2A27]' : 'bg-[#FAF8F5] text-[#4A443C] border-[#D8D2C7]'}`
+                    }, `${y}년`)
+                  )
+                ),
+                h('button', {
+                  onClick: handleSaveStaging,
+                  className: 'w-full py-3 rounded-2xl bg-[#2C2A27] text-[#FAF8F5] text-xs font-bold shadow-xs'
+                }, `${targetYear}년에 저장하기 (${staging.filter(s => s.text.trim()).length}개)`)
+              )
+            )
+          ),
+
+          // 서브뷰 2: 연도별 비교표
+          subView === 'compare' && h('div', { className: 'flex-1 flex flex-col overflow-hidden' },
+            h('div', { className: 'px-3.5 py-2 bg-[#FDFBF7] border-b border-[#E6E0D6] flex items-center justify-between gap-2 shrink-0' },
+              h('button', {
+                onClick: openCarryModal,
+                className: 'px-2.5 py-1.5 rounded-xl bg-[#F2EDE4] border border-[#D8D2C7] text-[11px] font-bold text-[#2C2A27]'
+              }, '작년 미완료 항목 가져오기'),
+              h('form', {
+                onSubmit: (e) => { e.preventDefault(); handleAddYear(newYearStr); },
+                className: 'flex items-center gap-1'
+              },
+                h('input', {
+                  type: 'number',
+                  value: newYearStr,
+                  onChange: (e) => setNewYearStr(e.target.value),
+                  placeholder: '연도(2027)',
+                  className: 'w-20 bg-white border border-[#D8D2C7] rounded-lg px-2 py-1 text-xs'
+                }),
+                h('button', { type: 'submit', className: 'px-2 py-1 rounded-lg bg-[#2C2A27] text-white text-[11px] font-bold' }, '+ 연도')
+              )
+            ),
+
+            h('div', { className: 'flex-1 overflow-auto thin-scroll' },
+              h('table', { className: 'border-collapse w-full text-left' },
+                h('thead', null,
+                  h('tr', null,
+                    h('th', { className: 'sticky top-0 left-0 z-30 bg-[#EFEAE0] border-b border-r border-[#D8D2C7] w-24 min-w-[96px] p-2.5 text-xs font-bold text-[#2C2A27]' }, '연도 · 달성'),
+                    BUCKET_CATEGORIES.map(cat =>
+                      h('th', {
+                        key: cat.name,
+                        className: 'sticky top-0 z-20 border-b border-r border-[#D8D2C7] min-w-[148px] p-2.5 text-xs font-bold',
+                        style: { backgroundColor: cat.bg, color: cat.text }
+                      }, cat.name)
+                    )
+                  )
+                ),
+                h('tbody', null,
+                  sortedYears.map(y => {
+                    const yItems = bucketData.items.filter(it => it.year === y);
+                    const doneCnt = yItems.filter(it => it.done).length;
+                    return h('tr', { key: y, className: 'border-b border-[#D8D2C7]' },
+                      h('td', { className: 'sticky left-0 z-10 bg-[#F7F3EC] border-r border-[#D8D2C7] align-top p-2.5' },
+                        h('div', { className: 'text-sm font-bold text-[#2C2A27]' }, `${y}년`),
+                        h('div', { className: 'text-[11px] text-[#6E685F] mt-0.5' }, `${doneCnt}/${yItems.length} 완료`),
+                        h('button', {
+                          onClick: () => { setTargetYear(y); setSubView('add'); },
+                          className: 'mt-2 w-full py-1 rounded-lg bg-white border border-[#D8D2C7] text-[10px] font-bold text-[#4A443C]'
+                        }, '+ 추가')
+                      ),
+                      BUCKET_CATEGORIES.map(cat => {
+                        const cellItems = yItems.filter(it => it.category === cat.name);
+                        return h('td', { key: cat.name, className: 'align-top p-2 border-r border-[#E6E0D6] bg-white/75' },
+                          h('div', { className: 'space-y-1.5 min-h-[68px]' },
+                            cellItems.length === 0
+                              ? h('div', { className: 'h-14 flex items-center justify-center text-xs text-[#C9C1B4]' }, '—')
+                              : cellItems.map(it =>
+                                  h('div', {
+                                    key: it.id,
+                                    className: 'p-2 rounded-xl bg-white border border-[#E6E0D6] flex items-start gap-1.5 shadow-2xs'
+                                  },
+                                    h('input', {
+                                      type: 'checkbox',
+                                      checked: it.done,
+                                      onChange: () => toggleBucketDone(it.id),
+                                      className: 'paper-check mt-0.5'
+                                    }),
+                                    h('div', {
+                                      onClick: () => setDetailItem({ ...it }),
+                                      className: 'flex-1 min-w-0 cursor-pointer'
+                                    },
+                                      h('p', {
+                                        className: `text-xs leading-snug break-words ${it.done ? 'line-through text-[#9E9689]' : it.hold ? 'text-[#8C8478]' : 'text-[#2C2A27]'}`
+                                      }, it.text),
+                                      (it.hold || it.doneDate || it.note || (it.year === curYear && it.isRoutine)) &&
+                                        h('div', { className: 'mt-1 flex flex-wrap gap-1 text-[10px]' },
+                                          it.year === curYear && it.isRoutine && h('span', { className: 'px-1.5 rounded bg-[#EFEAE0] text-[#2C2A27] font-bold' },
+                                            `루틴 ${(it.routineMonths || []).length}/12`
+                                          ),
+                                          it.hold && h('span', { className: 'px-1.5 rounded bg-[#EFEAE0] text-[#6E685F]' }, '보류'),
+                                          it.done && it.doneDate && h('span', { className: 'text-[#4A6B53]' }, it.doneDate),
+                                          it.note && h('span', { className: 'text-[#8A6D3B] truncate max-w-[100px]' }, `“${it.note}”`)
+                                        )
+                                    )
+                                  )
+                                )
+                          )
+                        );
+                      })
+                    );
+                  })
+                )
+              )
+            )
+          ),
+
+          // 서브뷰 3: 루틴 (당해 연도 버킷리스트 연동 월별 매트릭스 표)
+          subView === 'routine' && h('div', { className: 'flex-1 flex flex-col overflow-hidden bg-[#FAF8F5]' },
+            h('div', { className: 'bg-[#FDFBF7] border-b border-[#D8D2C7] px-3.5 py-3 space-y-2 shrink-0' },
+              h('div', { className: 'flex items-center justify-between gap-2' },
+                h('div', null,
+                  h('div', { className: 'flex items-center gap-1.5' },
+                    h('span', { className: 'text-sm font-bold text-[#2C2A27]' }, `${curYear}년 월간 루틴 표`),
+                    h('span', { className: 'text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#EFEAE0] text-[#5C554B] border border-[#D8D2C7]' },
+                      `${curMonth}월 ${routineMonthStats.doneThisMonth}/${routineMonthStats.total} (${routineMonthStats.rate}%)`
+                    )
+                  ),
+                  h('p', { className: 'text-[11px] text-[#6E685F] mt-0.5' }, '표 칸을 눌러 매달 1회 실행 여부를 체크하세요 (옆으로 밀어 1~12월 확인)')
+                ),
+                h('button', {
+                  onClick: () => setRoutinePickerOpen(v => !v),
+                  className: `px-2.5 py-1.5 rounded-xl text-[11px] font-bold border shrink-0 transition ${
+                    routinePickerOpen
+                      ? 'bg-[#2C2A27] text-[#FAF8F5] border-[#2C2A27]'
+                      : 'bg-white text-[#2C2A27] border-[#D8D2C7] hover:bg-[#F3EFE8]'
+                  }`
+                }, routinePickerOpen ? '선택 완료' : '+ 루틴 목표 선택')
+              ),
+
+              h('div', { className: 'w-full h-1.5 bg-[#E8E2D7] rounded-full overflow-hidden' },
+                h('div', {
+                  className: 'h-full rounded-full transition-all duration-300',
+                  style: { width: `${routineMonthStats.rate}%`, backgroundColor: '#4A6B53' }
+                })
+              ),
+
+              routinePickerOpen && h('div', { className: 'pt-2 border-t border-[#E6E0D6] space-y-2' },
+                h('div', { className: 'flex items-center justify-between text-[11px]' },
+                  h('span', { className: 'font-bold text-[#2C2A27]' }, `${curYear}년 버킷리스트에서 표에 넣을 목표 선택`),
+                  h('button', {
+                    onClick: () => { setTargetYear(curYear); setSubView('add'); },
+                    className: 'font-bold underline text-[#5C430D]'
+                  }, '+ 새 목표 추가')
+                ),
+                currentYearItems.length === 0
+                  ? h('p', { className: 'text-xs text-[#8C8478] py-2' },
+                      `${curYear}년에 등록된 버킷리스트가 없습니다. 먼저 [1. 추가하기]에서 목표를 등록해 주세요.`
+                    )
+                  : h('div', { className: 'max-h-36 overflow-y-auto space-y-1.5 pr-1 thin-scroll' },
+                      currentYearItems.map(it => {
+                        const catMeta = BUCKET_CATEGORIES.find(c => c.name === it.category) || BUCKET_CATEGORIES[0];
+                        return h('label', {
+                          key: it.id,
+                          className: 'flex items-center gap-2 p-2 rounded-xl bg-white border border-[#E6E0D6] cursor-pointer text-xs'
+                        },
+                          h('input', {
+                            type: 'checkbox',
+                            checked: Boolean(it.isRoutine),
+                            onChange: () => toggleRoutineTarget(it.id),
+                            className: 'paper-check'
+                          }),
+                          h('span', {
+                            className: 'px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0',
+                            style: { backgroundColor: catMeta.bg, color: catMeta.text }
+                          }, it.category),
+                          h('span', { className: 'truncate text-[#2C2A27] flex-1' }, it.text)
+                        );
+                      })
+                    )
+              )
+            ),
+
+            routineItems.length === 0
+              ? h('div', { className: 'flex-1 flex flex-col items-center justify-center p-6 text-center space-y-3' },
+                  h('div', { className: 'w-12 h-12 rounded-2xl bg-white border border-[#D8D2C7] flex items-center justify-center text-[#6E685F]' },
+                    h(SvgIcon, { name: 'repeat', className: 'w-5 h-5' })
+                  ),
+                  h('div', { className: 'space-y-1' },
+                    h('p', { className: 'text-sm font-bold text-[#2C2A27]' }, `아직 루틴 표에 연동된 ${curYear}년 목표가 없어요`),
+                    h('p', { className: 'text-xs text-[#6E685F] leading-relaxed' },
+                      '올해 버킷리스트 중 매달 실천 여부를 체크할 목표를 선택하면',
+                      h('br'),
+                      '1월~12월 월별 체크 표가 자동으로 만들어집니다.'
+                    )
+                  ),
+                  h('button', {
+                    onClick: () => setRoutinePickerOpen(true),
+                    className: 'px-4 py-2.5 rounded-xl bg-[#2C2A27] text-[#FAF8F5] text-xs font-bold'
+                  }, `${curYear}년 버킷리스트에서 목표 선택하기`)
+                )
+              : h('div', { className: 'flex-1 overflow-auto thin-scroll' },
+                  h('table', { className: 'border-collapse w-full text-left' },
+                    h('thead', null,
+                      h('tr', null,
+                        h('th', { className: 'sticky top-0 left-0 z-30 bg-[#EFEAE0] border-b border-r border-[#D8D2C7] w-40 min-w-[152px] p-2.5 text-xs font-bold text-[#2C2A27]' },
+                          `루틴 목표 (${curYear})`
+                        ),
+                        MONTHS_12.map(m => {
+                          const isCurrentM = m === curMonth;
+                          return h('th', {
+                            key: m,
+                            className: `sticky top-0 z-20 border-b border-r border-[#D8D2C7] w-12 min-w-[46px] p-2 text-center text-xs font-bold ${
+                              isCurrentM ? 'text-[#2C2A27]' : 'bg-[#F7F3EC] text-[#5C554B]'
+                            }`,
+                            style: isCurrentM ? { backgroundColor: theme.soft, color: theme.ink } : {}
+                          },
+                            h('div', null, `${m}월`),
+                            isCurrentM && h('div', { className: 'text-[9px] font-bold leading-none mt-0.5' }, '이번달')
+                          );
+                        })
+                      )
+                    ),
+                    h('tbody', null,
+                      routineItems.map(item => {
+                        const catMeta = BUCKET_CATEGORIES.find(c => c.name === item.category) || BUCKET_CATEGORIES[0];
+                        const checkedMonths = Array.isArray(item.routineMonths) ? item.routineMonths : [];
+                        const annualCount = checkedMonths.length;
+
+                        return h('tr', { key: item.id, className: 'border-b border-[#E6E0D6] bg-white hover:bg-[#FDFBF7]' },
+                          h('td', {
+                            onClick: () => setDetailItem({ ...item }),
+                            className: 'sticky left-0 z-10 bg-[#F9F6F0] border-r border-[#D8D2C7] p-2.5 align-middle cursor-pointer'
+                          },
+                            h('div', { className: 'flex items-center justify-between gap-1 mb-1' },
+                              h('span', {
+                                className: 'inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.2 rounded',
+                                style: { backgroundColor: catMeta.bg, color: catMeta.text }
+                              },
+                                h('span', { className: 'w-1.5 h-1.5 rounded-full', style: { backgroundColor: catMeta.dot } }),
+                                item.category.split('&')[0]
+                              ),
+                              h('span', { className: 'text-[10px] font-bold text-[#5C554B]' }, `${annualCount}/12`)
+                            ),
+                            h('p', { className: 'text-xs font-semibold text-[#2C2A27] leading-snug line-clamp-2 break-words' }, item.text)
+                          ),
+                          MONTHS_12.map(m => {
+                            const checked = checkedMonths.includes(m);
+                            const isCurrentM = m === curMonth;
+                            return h('td', {
+                              key: m,
+                              onClick: () => toggleRoutineMonth(item.id, m),
+                              className: 'border-r border-[#EFECE6] p-1.5 text-center align-middle cursor-pointer select-none transition',
+                              style: isCurrentM ? { backgroundColor: `${theme.soft}80` } : {}
+                            },
+                              h('div', {
+                                className: `w-7 h-7 mx-auto rounded-lg flex items-center justify-center border transition active:scale-90 ${
+                                  checked
+                                    ? 'border-transparent shadow-2xs'
+                                    : 'bg-[#FAF8F5] border-[#DCD5C9] hover:border-[#9E9689]'
+                                }`,
+                                style: checked ? { backgroundColor: theme.main, color: theme.ink } : {}
+                              },
+                                checked
+                                  ? h(SvgIcon, { name: 'check', className: 'w-4 h-4', strokeWidth: 2.6 })
+                                  : h('span', { className: 'text-[10px] text-[#C4BCB0]' }, '·')
+                              )
+                            );
+                          })
+                        );
+                      })
+                    ),
+                    h('tfoot', null,
+                      h('tr', { className: 'bg-[#F3EFE8] border-t-2 border-[#D8D2C7]' },
+                        h('td', { className: 'sticky left-0 z-10 bg-[#EFEAE0] border-r border-[#D8D2C7] p-2.5 text-xs font-bold text-[#2C2A27]' }, '월별 달성'),
+                        MONTHS_12.map(m => {
+                          const doneInM = routineItems.filter(it => (it.routineMonths || []).includes(m)).length;
+                          const allDone = routineItems.length > 0 && doneInM === routineItems.length;
+                          const isCurrentM = m === curMonth;
+                          return h('td', {
+                            key: m,
+                            className: `border-r border-[#E2DBD0] p-2 text-center text-[11px] font-bold ${
+                              allDone ? 'text-emerald-700' : 'text-[#5C554B]'
+                            }`,
+                            style: isCurrentM ? { backgroundColor: theme.soft, color: theme.ink } : {}
+                          }, `${doneInM}/${routineItems.length}`);
+                        })
+                      )
+                    )
+                  )
+                )
+          ),
+
+          // 항목 상세 관리 모달
+          detailItem && h('div', { className: 'absolute inset-0 z-40 bg-black/45 flex items-end justify-center' },
+            h('div', { className: 'bg-white w-full rounded-t-3xl p-4 space-y-3 shadow-2xl' },
+              h('div', { className: 'flex items-center justify-between' },
+                h('span', { className: 'text-xs font-bold text-[#6E685F]' }, `${detailItem.year}년 목표 관리`),
+                h('button', { onClick: () => setDetailItem(null), className: 'p-1 text-[#7A7368]' },
+                  h(SvgIcon, { name: 'x', className: 'w-4 h-4' })
+                )
+              ),
+              h('input', {
+                type: 'text',
+                value: detailItem.text,
+                onChange: (e) => setDetailItem(prev => ({ ...prev, text: e.target.value })),
+                className: 'w-full rounded-xl bg-[#FAF8F5] border border-[#D8D2C7] px-3 py-2 text-[16px]'
+              }),
+              h('div', { className: 'grid grid-cols-2 gap-2 text-xs' },
+                h('select', {
+                  value: detailItem.category,
+                  onChange: (e) => setDetailItem(prev => ({ ...prev, category: e.target.value })),
+                  className: 'rounded-xl bg-[#FAF8F5] border border-[#D8D2C7] px-2.5 py-2'
+                }, catNames.map(c => h('option', { key: c, value: c }, c))),
+                h('select', {
+                  value: detailItem.done ? 'done' : detailItem.hold ? 'hold' : 'active',
+                  onChange: (e) => {
+                    const v = e.target.value;
+                    setDetailItem(prev => ({
+                      ...prev,
+                      done: v === 'done',
+                      hold: v === 'hold',
+                      doneDate: v === 'done' ? (prev.doneDate || todayStr) : ''
+                    }));
+                  },
+                  className: 'rounded-xl bg-[#FAF8F5] border border-[#D8D2C7] px-2.5 py-2'
+                },
+                  h('option', { value: 'active' }, '진행중'),
+                  h('option', { value: 'done' }, '완료'),
+                  h('option', { value: 'hold' }, '보류')
+                )
+              ),
+              Number(detailItem.year) === curYear && h('label', {
+                className: 'flex items-center justify-between p-2.5 rounded-xl bg-[#FAF8F5] border border-[#E6E0D6] text-xs cursor-pointer'
+              },
+                h('span', { className: 'font-bold text-[#2C2A27]' }, '3. 루틴 표에 연동하여 매달 체크하기'),
+                h('input', {
+                  type: 'checkbox',
+                  checked: Boolean(detailItem.isRoutine),
+                  onChange: (e) => setDetailItem(prev => ({ ...prev, isRoutine: e.target.checked })),
+                  className: 'paper-check'
+                })
+              ),
+              h('input', {
+                type: 'date',
+                value: detailItem.doneDate || '',
+                onChange: (e) => setDetailItem(prev => ({ ...prev, doneDate: e.target.value })),
+                className: 'w-full rounded-xl bg-[#FAF8F5] border border-[#D8D2C7] px-3 py-2 text-xs'
+              }),
+              h('input', {
+                type: 'text',
+                value: detailItem.note || '',
+                onChange: (e) => setDetailItem(prev => ({ ...prev, note: e.target.value })),
+                placeholder: '한 줄 후기',
+                className: 'w-full rounded-xl bg-[#FAF8F5] border border-[#D8D2C7] px-3 py-2 text-[16px]'
+              }),
+              h('div', { className: 'flex gap-2 pt-1' },
+                h('button', {
+                  onClick: () => {
+                    setBucketData(prev => ({ ...prev, items: prev.items.filter(i => i.id !== detailItem.id) }));
+                    setDetailItem(null);
+                    showToast('삭제되었습니다.');
+                  },
+                  className: 'px-4 py-2.5 rounded-xl bg-red-50 text-red-600 text-xs font-bold'
+                }, '삭제'),
+                h('button', {
+                  onClick: () => {
+                    if (!detailItem.text.trim()) return;
+                    setBucketData(prev => ({
+                      ...prev,
+                      items: prev.items.map(i => i.id === detailItem.id ? { ...detailItem, text: detailItem.text.trim() } : i)
+                    }));
+                    setDetailItem(null);
+                    showToast('저장되었습니다.');
+                  },
+                  className: 'flex-1 py-2.5 rounded-xl bg-[#2C2A27] text-white text-xs font-bold'
+                }, '저장하기')
+              )
+            )
+          ),
+
+          // 작년 미완료 가져오기 모달
+          carryModalOpen && h('div', { className: 'absolute inset-0 z-40 bg-black/45 flex items-center justify-center p-4' },
+            h('div', { className: 'bg-white rounded-3xl p-5 w-full max-w-xs space-y-3 shadow-xl' },
+              h('h3', { className: 'text-sm font-bold text-[#2C2A27]' }, '작년 미완료 항목 가져오기'),
+              h('div', { className: 'grid grid-cols-2 gap-2 text-xs' },
+                h('div', null,
+                  h('span', { className: 'text-[11px] text-[#6E685F] block mb-1' }, '기준 연도'),
+                  h('select', {
+                    value: carryFromYear,
+                    onChange: (e) => setCarryFromYear(Number(e.target.value)),
+                    className: 'w-full border border-[#D8D2C7] rounded-xl p-2'
+                  }, sortedYears.map(y => h('option', { key: y, value: y }, `${y}년`)))
+                ),
+                h('div', null,
+                  h('span', { className: 'text-[11px] text-[#6E685F] block mb-1' }, '대상 연도'),
+                  h('select', {
+                    value: carryToYear,
+                    onChange: (e) => setCarryToYear(Number(e.target.value)),
+                    className: 'w-full border border-[#D8D2C7] rounded-xl p-2'
+                  }, sortedYears.map(y => h('option', { key: y, value: y }, `${y}년`)))
+                )
+              ),
+              h('div', { className: 'flex gap-2 pt-2' },
+                h('button', { onClick: () => setCarryModalOpen(false), className: 'flex-1 py-2 rounded-xl bg-[#F3EFE8] text-xs font-semibold' }, '취소'),
+                h('button', { onClick: executeCarryOver, className: 'flex-1 py-2 rounded-xl bg-[#2C2A27] text-white text-xs font-bold' }, '가져오기')
+              )
+            )
+          )
+        );
+      }
+
+      // =========================================================================
+      // TAB 4: 모아보기 (추억 넘기기 터치 스와이프 · 해시태그 · 사진 · 검색)
+      // =========================================================================
+      function BrowseTab({
+        entries, setEntries, tags, setTags, todayStr, theme,
+        onJumpToDate, onOpenPhoto, showToast
+      }) {
+        const [subTab, setSubTab] = useState('memories');
+
+        const memoryCards = useMemo(() => {
+          const curY = Number(todayStr.slice(0, 4));
+          const mmdd = todayStr.slice(4);
+          const allYears = new Set(entries.map(e => Number(e.date.slice(0, 4))));
+          const pastYears = [...allYears].filter(y => y < curY).sort((a, b) => b - a);
+          if (pastYears.length === 0) pastYears.push(curY - 1);
+
+          const cards = pastYears.map(y => {
+            const dStr = `${y}${mmdd}`;
+            const diff = curY - y;
+            return {
+              key: `y_${y}`,
+              label: diff === 1 ? '작년 오늘' : `${diff}년 전 오늘`,
+              date: dStr,
+              items: entries.filter(e => e.date === dStr)
+            };
+          });
+
+          const fillers = [
+            { label: '지난주 오늘', date: shiftDateByDays(todayStr, -7) },
+            { label: '지난달 오늘', date: shiftDateByMonths(todayStr, -1) },
+            { label: '지지난달 오늘', date: shiftDateByMonths(todayStr, -2) },
+            { label: '3개월 전 오늘', date: shiftDateByMonths(todayStr, -3) },
+            { label: '6개월 전 오늘', date: shiftDateByMonths(todayStr, -6) }
+          ];
+
+          for (let i = 0; i < fillers.length; i++) {
+            if (cards.length >= 5) break;
+            const f = fillers[i];
+            if (!cards.some(c => c.date === f.date)) {
+              cards.push({
+                key: `f_${f.date}`,
+                label: f.label,
+                date: f.date,
+                items: entries.filter(e => e.date === f.date)
+              });
+            }
+          }
+          return cards;
+        }, [entries, todayStr]);
+
+        const [memIdx, setMemIdx] = useState(0);
+        const [dragOffsetX, setDragOffsetX] = useState(0);
+        const [isDragging, setIsDragging] = useState(false);
+        const touchStartXRef = useRef(null);
+        const touchStartYRef = useRef(null);
+
+        const handleTouchStart = (e) => {
+          if (!e.touches || e.touches.length === 0) return;
+          touchStartXRef.current = e.touches[0].clientX;
+          touchStartYRef.current = e.touches[0].clientY;
+          setIsDragging(true);
+        };
+
+        const handleTouchMove = (e) => {
+          if (touchStartXRef.current === null || !e.touches || e.touches.length === 0) return;
+          const dx = e.touches[0].clientX - touchStartXRef.current;
+          const dy = e.touches[0].clientY - touchStartYRef.current;
+          if (Math.abs(dx) > Math.abs(dy)) {
+            setDragOffsetX(dx);
+          }
+        };
+
+        const handleTouchEnd = () => {
+          if (touchStartXRef.current === null) return;
+          const threshold = 48;
+          if (dragOffsetX <= -threshold && memIdx < memoryCards.length - 1) {
+            setMemIdx(i => i + 1);
+          } else if (dragOffsetX >= threshold && memIdx > 0) {
+            setMemIdx(i => i - 1);
+          }
+          touchStartXRef.current = null;
+          touchStartYRef.current = null;
+          setIsDragging(false);
+          setDragOffsetX(0);
+        };
+
+        const [selectedTag, setSelectedTag] = useState(null);
+        const [tagActionMode, setTagActionMode] = useState(null);
+        const [tagTargetInput, setTagTargetInput] = useState('');
+        const [tagDeleteConfirm, setTagDeleteConfirm] = useState(false);
+
+        const tagCounts = useMemo(() => {
+          const map = {};
+          tags.forEach(t => { map[t] = 0; });
+          entries.forEach(e => {
+            extractTagNamesFromText(e.text).forEach(t => {
+              map[t] = (map[t] || 0) + 1;
+            });
+          });
+          return map;
+        }, [tags, entries]);
+
+        const tagFilteredEntries = useMemo(() => {
+          if (!selectedTag) return [];
+          return entries
+            .filter(e => extractTagNamesFromText(e.text).includes(selectedTag))
+            .sort((a, b) => b.date.localeCompare(a.date) || (b.time || '').localeCompare(a.time || ''));
+        }, [entries, selectedTag]);
+
+        const handleRenameTag = (e) => {
+          e.preventDefault();
+          const nextName = normalizeTagName(tagTargetInput);
+          if (!nextName || !selectedTag || nextName === selectedTag) return;
+
+          const regex = new RegExp(`#${selectedTag}(?![가-힣a-zA-Z0-9_])`, 'g');
+          setEntries(prev => prev.map(ent => ({
+            ...ent,
+            text: (ent.text || '').replace(regex, `#${nextName}`)
+          })));
+          setTags(prev => [...new Set(prev.map(t => (t === selectedTag ? nextName : t)))]);
+          setSelectedTag(nextName);
+          setTagActionMode(null);
+          setTagTargetInput('');
+          showToast(`#${selectedTag} 태그가 #${nextName}(으)로 변경되었습니다.`);
+        };
+
+        const handleMergeTag = (e) => {
+          e.preventDefault();
+          const target = normalizeTagName(tagTargetInput);
+          if (!target || !selectedTag || target === selectedTag) return;
+
+          const regex = new RegExp(`#${selectedTag}(?![가-힣a-zA-Z0-9_])`, 'g');
+          setEntries(prev => prev.map(ent => {
+            if (!extractTagNamesFromText(ent.text).includes(selectedTag)) return ent;
+            let updated = (ent.text || '').replace(regex, `#${target}`);
+            const seen = new Set();
+            updated = updated.replace(/#([가-힣a-zA-Z0-9_]+)/g, (full, name) => {
+              if (seen.has(name)) return '';
+              seen.add(name);
+              return full;
+            }).replace(/\s{2,}/g, ' ').trim();
+            return { ...ent, text: updated };
+          }));
+
+          setTags(prev => [...new Set(prev.filter(t => t !== selectedTag).concat(target))]);
+          setSelectedTag(target);
+          setTagActionMode(null);
+          setTagTargetInput('');
+          showToast(`#${target} 태그로 합쳐졌습니다.`);
+        };
+
+        const handleDeleteTag = () => {
+          if (!selectedTag) return;
+          if (!tagDeleteConfirm) {
+            setTagDeleteConfirm(true);
+            return;
+          }
+          const regex = new RegExp(`\\s*#${selectedTag}(?![가-힣a-zA-Z0-9_])`, 'g');
+          setEntries(prev => prev.map(ent => ({
+            ...ent,
+            text: (ent.text || '').replace(regex, '').trim()
+          })));
+          setTags(prev => prev.filter(t => t !== selectedTag));
+          showToast(`#${selectedTag} 태그가 삭제되었습니다.`);
+          setSelectedTag(null);
+          setTagDeleteConfirm(false);
+        };
+
+        const groupedPhotos = useMemo(() => {
+          const groups = {};
+          const sorted = [...entries].sort((a, b) => b.date.localeCompare(a.date));
+          sorted.forEach(ent => {
+            if (!ent.photos || ent.photos.length === 0) return;
+            const ym = `${ent.date.slice(0, 4)}년 ${Number(ent.date.slice(5, 7))}월`;
+            if (!groups[ym]) groups[ym] = [];
+            ent.photos.forEach((src, i) => {
+              groups[ym].push({ id: `${ent.id}_${i}`, src, date: ent.date });
+            });
+          });
+          return Object.entries(groups);
+        }, [entries]);
+
+        const [searchQuery, setSearchQuery] = useState('');
+        const searchResults = useMemo(() => {
+          const q = searchQuery.trim().toLowerCase();
+          if (!q) return [];
+          return entries
+            .filter(e => (e.text || '').toLowerCase().includes(q))
+            .sort((a, b) => b.date.localeCompare(a.date) || (b.time || '').localeCompare(a.time || ''));
+        }, [entries, searchQuery]);
+
+        const curCard = memoryCards[memIdx] || memoryCards[0];
+
+        return h('div', { className: 'flex-1 flex flex-col overflow-hidden bg-[#FAF8F5]' },
+          h('div', { className: 'bg-white border-b border-[#E6E0D6] px-3 py-2.5 shrink-0' },
+            h('div', { className: 'grid grid-cols-4 bg-[#F3EFE8] p-1 rounded-xl text-xs' },
+              [
+                { id: 'memories', label: '추억 넘기기' },
+                { id: 'tags', label: '해시태그' },
+                { id: 'photos', label: '사진' },
+                { id: 'search', label: '검색' }
+              ].map(st =>
+                h('button', {
+                  key: st.id,
+                  onClick: () => setSubTab(st.id),
+                  className: `py-1.5 rounded-lg font-bold transition ${subTab === st.id ? 'bg-white text-[#26231F] shadow-2xs' : 'text-[#7A7368]'}`
+                }, st.label)
+              )
+            )
+          ),
+
+          // 1. 추억 넘기기
+          subTab === 'memories' && curCard && h('div', { className: 'flex-1 flex flex-col justify-between p-4 overflow-hidden select-none' },
+            h('div', { className: 'flex items-center justify-between text-xs text-[#6E685F]' },
+              h('span', null, '손가락으로 좌우로 밀어 추억을 넘겨보세요'),
+              h('span', { className: 'font-bold' }, `${memIdx + 1} / ${memoryCards.length}`)
+            ),
+            h('div', {
+              onTouchStart: handleTouchStart,
+              onTouchMove: handleTouchMove,
+              onTouchEnd: handleTouchEnd,
+              style: {
+                transform: `translateX(${dragOffsetX * 0.45}px)`,
+                transition: isDragging ? 'none' : 'transform 0.25s ease-out'
+              },
+              className: 'my-3 flex-1 bg-white rounded-3xl border border-[#E6E0D6] shadow-sm p-4 flex flex-col justify-between overflow-hidden'
+            },
+              h('div', { className: 'space-y-2 overflow-y-auto thin-scroll pr-1' },
+                h('div', { className: 'flex items-center justify-between' },
+                  h('span', {
+                    className: 'px-2.5 py-1 rounded-full text-xs font-bold',
+                    style: { backgroundColor: theme.soft, color: theme.ink }
+                  }, curCard.label),
+                  h('span', { className: 'text-xs font-semibold text-[#6E685F]' }, formatFullDateKorean(curCard.date))
+                ),
+                curCard.items.length === 0
+                  ? h('div', { className: 'h-56 flex items-center justify-center text-sm text-[#9E9689]' }, '기록이 없어요')
+                  : h('div', { className: 'space-y-3 pt-2' },
+                      curCard.items.map(it =>
+                        h('div', { key: it.id, className: 'space-y-2 border-b border-[#F2EEE7] pb-3 last:border-b-0' },
+                          it.photos && it.photos.length > 0 && h('div', {
+                            className: `grid gap-1.5 ${it.photos.length === 1 ? 'grid-cols-1' : 'grid-cols-2'}`
+                          },
+                            it.photos.map((src, i) =>
+                              h('img', {
+                                key: i,
+                                src,
+                                alt: '',
+                                onClick: () => onOpenPhoto(src, it.date),
+                                className: 'w-full h-36 object-cover rounded-xl border border-[#EFECE6] cursor-pointer'
+                              })
+                            )
+                          ),
+                          h('p', { className: 'text-sm text-[#26231F] leading-relaxed whitespace-pre-line' }, it.text)
+                        )
+                      )
+                    )
+              ),
+              h('button', {
+                onClick: () => onJumpToDate(curCard.date),
+                className: 'mt-3 w-full py-2.5 rounded-2xl text-xs font-bold shrink-0',
+                style: { backgroundColor: theme.main, color: theme.ink }
+              }, '그날 타임라인 보기')
+            ),
+            h('div', { className: 'flex items-center justify-center gap-1.5' },
+              memoryCards.map((c, idx) =>
+                h('button', {
+                  key: c.key,
+                  onClick: () => setMemIdx(idx),
+                  className: `h-2 rounded-full transition-all ${idx === memIdx ? 'w-5' : 'w-2 bg-[#D8D2C7]'}`,
+                  style: idx === memIdx ? { backgroundColor: theme.main } : {},
+                  'aria-label': c.label
+                })
+              )
+            )
+          ),
+
+          // 2. 해시태그
+          subTab === 'tags' && h('div', { className: 'flex-1 overflow-y-auto p-4 space-y-4 thin-scroll' },
+            h('div', { className: 'flex flex-wrap gap-2' },
+              tags.map(t => {
+                const active = selectedTag === t;
+                return h('button', {
+                  key: t,
+                  onClick: () => {
+                    setSelectedTag(active ? null : t);
+                    setTagActionMode(null);
+                    setTagDeleteConfirm(false);
+                  },
+                  className: 'px-3 py-1.5 rounded-full text-xs font-bold border transition',
+                  style: active
+                    ? { backgroundColor: theme.main, color: theme.ink, borderColor: theme.border }
+                    : { backgroundColor: '#FFFFFF', color: '#4A443C', borderColor: '#E2DBD0' }
+                },
+                  `#${t} `,
+                  h('span', { className: 'opacity-70 ml-0.5' }, tagCounts[t] || 0)
+                );
+              })
+            ),
+            selectedTag && h('div', { className: 'bg-white rounded-2xl border border-[#E6E0D6] p-3.5 space-y-3' },
+              h('div', { className: 'flex items-center justify-between flex-wrap gap-2' },
+                h('span', { className: 'text-sm font-bold text-[#26231F]' }, `#${selectedTag} (${tagFilteredEntries.length}건)`),
+                h('div', { className: 'flex items-center gap-1.5 text-xs' },
+                  h('button', {
+                    onClick: () => { setTagActionMode('rename'); setTagTargetInput(selectedTag); setTagDeleteConfirm(false); },
+                    className: 'px-2.5 py-1 rounded-lg bg-[#F5F2EC] font-semibold text-[#3B3630]'
+                  }, '이름 변경'),
+                  h('button', {
+                    onClick: () => { setTagActionMode('merge'); setTagTargetInput(''); setTagDeleteConfirm(false); },
+                    className: 'px-2.5 py-1 rounded-lg bg-[#F5F2EC] font-semibold text-[#3B3630]'
+                  }, '합치기'),
+                  h('button', {
+                    onClick: handleDeleteTag,
+                    className: `px-2.5 py-1 rounded-lg font-bold ${tagDeleteConfirm ? 'bg-red-600 text-white' : 'bg-red-50 text-red-600'}`
+                  }, tagDeleteConfirm ? '삭제 확정' : '삭제')
+                )
+              ),
+              tagActionMode === 'rename' && h('form', { onSubmit: handleRenameTag, className: 'flex gap-1.5' },
+                h('input', {
+                  type: 'text',
+                  value: tagTargetInput,
+                  onChange: (e) => setTagTargetInput(e.target.value),
+                  placeholder: '새 태그 이름',
+                  className: 'flex-1 bg-[#FAF8F5] border border-[#DCD5C9] rounded-xl px-3 py-1.5 text-[16px]'
+                }),
+                h('button', { type: 'submit', className: 'px-3 py-1.5 rounded-xl bg-[#26231F] text-white text-xs font-bold' }, '변경')
+              ),
+              tagActionMode === 'merge' && h('form', { onSubmit: handleMergeTag, className: 'space-y-1.5' },
+                h('span', { className: 'text-[11px] text-[#6E685F] block' }, '어느 태그로 합칠까요?'),
+                h('div', { className: 'flex gap-1.5' },
+                  h('select', {
+                    value: tagTargetInput,
+                    onChange: (e) => setTagTargetInput(e.target.value),
+                    className: 'flex-1 bg-[#FAF8F5] border border-[#DCD5C9] rounded-xl px-3 py-1.5 text-xs'
+                  },
+                    h('option', { value: '' }, '대상 태그 선택'),
+                    tags.filter(t => t !== selectedTag).map(t => h('option', { key: t, value: t }, `#${t}`))
+                  ),
+                  h('button', { type: 'submit', className: 'px-3 py-1.5 rounded-xl bg-[#26231F] text-white text-xs font-bold' }, '합치기')
+                )
+              ),
+              h('div', { className: 'space-y-2 pt-1' },
+                tagFilteredEntries.map(ent =>
+                  h('div', {
+                    key: ent.id,
+                    onClick: () => onJumpToDate(ent.date),
+                    className: 'p-3 rounded-xl bg-[#FAF8F5] border border-[#EFECE6] cursor-pointer space-y-1'
+                  },
+                    h('div', { className: 'text-[11px] font-bold text-[#7A7368]' }, `${formatFullDateKorean(ent.date)} ${ent.time || ''}`),
+                    h('p', { className: 'text-xs text-[#26231F] whitespace-pre-line' }, ent.text)
+                  )
+                )
+              )
+            )
+          ),
+
+          // 3. 사진 갤러리
+          subTab === 'photos' && h('div', { className: 'flex-1 overflow-y-auto p-4 space-y-5 thin-scroll' },
+            groupedPhotos.length === 0
+              ? h('div', { className: 'h-60 flex items-center justify-center text-sm text-[#8C8478]' }, '첨부된 사진이 아직 없습니다')
+              : groupedPhotos.map(([ymLabel, list]) =>
+                  h('div', { key: ymLabel, className: 'space-y-2' },
+                    h('h3', { className: 'text-xs font-bold text-[#5C554B]' }, `${ymLabel} (${list.length})`),
+                    h('div', { className: 'grid grid-cols-3 gap-1.5' },
+                      list.map(ph =>
+                        h('div', {
+                          key: ph.id,
+                          onClick: () => onOpenPhoto(ph.src, ph.date),
+                          className: 'aspect-square rounded-xl overflow-hidden bg-white border border-[#E6E0D6] cursor-pointer'
+                        }, h('img', { src: ph.src, alt: '', className: 'w-full h-full object-cover' }))
+                      )
+                    )
+                  )
+                )
+          ),
+
+          // 4. 검색
+          subTab === 'search' && h('div', { className: 'flex-1 flex flex-col overflow-hidden p-4 space-y-3' },
+            h('input', {
+              type: 'text',
+              value: searchQuery,
+              onChange: (e) => setSearchQuery(e.target.value),
+              placeholder: '본문이나 #해시태그 키워드로 검색...',
+              className: 'w-full bg-white border border-[#DCD5C9] rounded-2xl px-4 py-2.5 text-[16px] focus:outline-none'
+            }),
+            h('div', { className: 'flex-1 overflow-y-auto space-y-2 thin-scroll' },
+              searchQuery.trim() === ''
+                ? h('p', { className: 'text-xs text-[#8C8478] text-center py-10' }, '검색어를 입력하면 일치하는 일기가 바로 나타납니다.')
+                : searchResults.length === 0
+                ? h('p', { className: 'text-xs text-[#8C8478] text-center py-10' }, '검색 결과가 없습니다.')
+                : searchResults.map(ent =>
+                    h('div', {
+                      key: ent.id,
+                      onClick: () => onJumpToDate(ent.date),
+                      className: 'bg-white p-3.5 rounded-2xl border border-[#E6E0D6] cursor-pointer space-y-1'
+                    },
+                      h('div', { className: 'text-[11px] font-bold text-[#7A7368]' }, `${formatFullDateKorean(ent.date)} ${ent.time || ''}`),
+                      h('p', { className: 'text-xs text-[#26231F] whitespace-pre-line' }, ent.text)
+                    )
+                  )
+            )
+          )
+        );
+      }
+
+      // =========================================================================
+      // TAB 5: 설정 (엑셀·PDF 입출력, 제미나이 AI 키 테스트, 전체 백업, 꾸미기)
+      // =========================================================================
+      function SettingsTab({
+        entries, setEntries, chronicle, setChronicle, bucketData, setBucketData,
+        tags, setTags, settings, setSettings,
+        geminiApiKey, aiTestState, onTestGeminiKey,
+        lastBackup, setLastBackup, backupOverdue,
+        todayStr, theme, showToast
+      }) {
+        const [localKeyInput, setLocalKeyInput] = useState(geminiApiKey);
+        const [pdfYearFilter, setPdfYearFilter] = useState('all');
+        const [pdfPreviewOpen, setPdfPreviewOpen] = useState(false);
+
+        const [importPreview, setImportPreview] = useState(null);
+        const [bulkPdfYear, setBulkPdfYear] = useState(new Date().getFullYear());
+        const [restoreModalData, setRestoreModalData] = useState(null);
+
+        useEffect(() => {
+          setLocalKeyInput(geminiApiKey);
+        }, [geminiApiKey]);
+
+        const availableYears = useMemo(() => {
+          const ys = new Set(entries.map(e => Number(e.date.slice(0, 4))));
+          return [...ys].sort((a, b) => b - a);
+        }, [entries]);
+
+        const handleBgUpload = async (e) => {
+          const file = e.target.files && e.target.files[0];
+          e.target.value = '';
+          if (!file) return;
+          const dataUrl = await resizeImageFileToJpeg(file, 1024, 0.8);
+          if (!dataUrl) {
+            showToast('이미지를 불러올 수 없습니다.');
+            return;
+          }
+          setSettings(prev => ({ ...prev, bg: dataUrl }));
+          showToast('타임라인 배경 사진이 적용되었습니다.');
+        };
+
+        const handleExportExcel = () => {
+          if (!window.XLSX) {
+            showToast('엑셀 도구를 불러오지 못했습니다. 인터넷 연결을 확인해 주세요.');
+            return;
+          }
+          try {
+            const wb = window.XLSX.utils.book_new();
+
+            const sortedEntries = [...entries].sort((a, b) => a.date.localeCompare(b.date) || (a.time || '').localeCompare(b.time || ''));
+            const diaryRows = [
+              ['날짜', '시간', '본문', '해시태그'],
+              ...sortedEntries.map(e => [
+                e.date,
+                e.time || '',
+                e.text || '',
+                extractTagNamesFromText(e.text).map(t => `#${t}`).join(' ')
+              ])
+            ];
+            const wsDiary = window.XLSX.utils.aoa_to_sheet(diaryRows);
+            window.XLSX.utils.book_append_sheet(wb, wsDiary, '일기');
+
+            const chronYears = [...new Set(chronicle.years.map(Number))].sort((a, b) => b - a);
+            const chronRows = [
+              ['월', ...chronYears.map(y => `${y}년`)],
+              ...Array.from({ length: 12 }, (_, idx) => {
+                const m = idx + 1;
+                return [`${m}월`, ...chronYears.map(y => (chronicle.cells[`${y}-${pad2(m)}`] || []).join(', '))];
+              })
+            ];
+            const wsChron = window.XLSX.utils.aoa_to_sheet(chronRows);
+            window.XLSX.utils.book_append_sheet(wb, wsChron, '연대기');
+
+            const bucketRows = [
+              ['연도', '카테고리', '목표', '상태', '완료일', '루틴여부', '루틴체크월', '한줄후기'],
+              ...[...bucketData.items]
+                .sort((a, b) => b.year - a.year)
+                .map(it => [
+                  String(it.year),
+                  it.category,
+                  it.text,
+                  it.done ? '완료' : it.hold ? '보류' : '진행중',
+                  it.doneDate || '',
+                  it.isRoutine ? 'Y' : 'N',
+                  Array.isArray(it.routineMonths) ? it.routineMonths.map(m => `${m}월`).join(', ') : '',
+                  it.note || ''
+                ])
+            ];
+            const wsBucket = window.XLSX.utils.aoa_to_sheet(bucketRows);
+            window.XLSX.utils.book_append_sheet(wb, wsBucket, '버킷리스트');
+
+            window.XLSX.writeFile(wb, `타임라인일기_버킷리스트_${todayStr}.xlsx`);
+            showToast('엑셀(.xlsx) 파일이 저장되었습니다.');
+          } catch (err) {
+            showToast('엑셀 파일 생성 중 오류가 발생했습니다.');
+          }
+        };
+
+        const handleDownloadTemplateXlsx = () => {
+          if (!window.XLSX) {
+            showToast('엑셀 도구를 불러오지 못했습니다.');
+            return;
+          }
+          const wb = window.XLSX.utils.book_new();
+          const rows = [
+            ['날짜', '시간(선택)', '본문', '해시태그'],
+            ['2025-12-10', '11:18', '점심시간에 산책하며 남긴 첫 메모입니다. #통찰 #해볼래', '#통찰 #해볼래']
+          ];
+          const ws = window.XLSX.utils.aoa_to_sheet(rows);
+          window.XLSX.utils.book_append_sheet(wb, ws, '일기양식');
+          window.XLSX.writeFile(wb, '타임라인일기_표준양식.xlsx');
+          showToast('엑셀 표준 양식이 다운로드되었습니다.');
+        };
+
+        const handleImportExcelFile = async (e) => {
+          const file = e.target.files && e.target.files[0];
+          e.target.value = '';
+          if (!file) return;
+          if (!window.XLSX) {
+            showToast('엑셀 분석 도구를 불러오지 못했습니다.');
+            return;
+          }
+          try {
+            const buf = await file.arrayBuffer();
+            const wb = window.XLSX.read(buf, { type: 'array' });
+            const firstSheet = wb.Sheets[wb.SheetNames[0]];
+            const rows = window.XLSX.utils.sheet_to_json(firstSheet, { header: 1, raw: false });
+
+            if (!rows || rows.length <= 1) {
+              showToast('파일에 가져올 데이터 행이 없습니다.');
+              return;
+            }
+
+            const headers = rows[0].map(hCell => String(hCell || '').trim());
+            const dateIdx = headers.findIndex(hCell => hCell.includes('날짜') || hCell.toLowerCase() === 'date');
+            const timeIdx = headers.findIndex(hCell => hCell.includes('시간') || hCell.toLowerCase() === 'time');
+            const bodyIdx = headers.findIndex(hCell => hCell.includes('본문') || hCell.includes('내용') || hCell.toLowerCase() === 'text');
+            const tagIdx = headers.findIndex(hCell => hCell.includes('해시태그') || hCell.includes('태그') || hCell.toLowerCase() === 'tags');
+
+            const cDate = dateIdx >= 0 ? dateIdx : 0;
+            const cTime = timeIdx >= 0 ? timeIdx : 1;
+            const cBody = bodyIdx >= 0 ? bodyIdx : 2;
+            const cTag = tagIdx >= 0 ? tagIdx : 3;
+
+            const parsedItems = [];
+            let errorCount = 0;
+
+            rows.slice(1).forEach(r => {
+              if (!r || r.every(cell => !String(cell || '').trim())) return;
+              const normDate = normalizeDateString(r[cDate]);
+              const bodyStr = String(r[cBody] || '').trim();
+              const tagStr = String(r[cTag] || '').trim();
+
+              if (!normDate || (!bodyStr && !tagStr)) {
+                errorCount++;
+                return;
+              }
+
+              let combinedText = bodyStr;
+              if (tagStr) {
+                const extraTags = tagStr.split(/\s+/).map(t => t.startsWith('#') ? t : `#${t}`).filter(t => t.length > 1);
+                extraTags.forEach(t => {
+                  if (!combinedText.includes(t)) combinedText = `${combinedText} ${t}`.trim();
+                });
+              }
+
+              parsedItems.push({
+                date: normDate,
+                time: normalizeTimeString(r[cTime]),
+                text: combinedText,
+                photos: []
+              });
+            });
+
+            setImportPreview({ isPdf: false, items: parsedItems, errorCount });
+          } catch (err) {
+            showToast('엑셀/CSV 파일을 읽는 중 오류가 발생했습니다.');
+          }
+        };
+
+        const handleDownloadTemplatePdf = () => {
+          const lines = [
+            '12/10(목)',
+            '11:18',
+            'Sample Diary Entry (2025-12-10 11:18) #sample',
+            'Date format: YYYY-MM-DD or MM/DD(Weekday), Time: HH:MM (optional)'
+          ];
+          const contentStream = `BT /F1 12 Tf 50 760 Td (${lines[0]}) Tj 0 -20 Td (${lines[1]}) Tj 0 -20 Td (${lines[2]}) Tj 0 -24 Td (${lines[3]}) Tj ET`;
+          const pdfObjects = [
+            '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+            '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
+            '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj',
+            `4 0 obj << /Length ${contentStream.length} >> stream\n${contentStream}\nendstream endobj`,
+            '5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj'
+          ];
+          let pdf = '%PDF-1.4\n';
+          const offsets = [0];
+          pdfObjects.forEach(obj => {
+            offsets.push(pdf.length);
+            pdf += obj + '\n';
+          });
+          const xrefStart = pdf.length;
+          pdf += `xref\n0 ${pdfObjects.length + 1}\n0000000000 65535 f \n`;
+          for (let i = 1; i < offsets.length; i++) {
+            pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+          }
+          pdf += `trailer << /Size ${pdfObjects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`;
+
+          const blob = new Blob([pdf], { type: 'application/pdf' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = '타임라인일기_표준양식.pdf';
+          a.click();
+          URL.revokeObjectURL(url);
+          showToast('PDF 표준 양식이 다운로드되었습니다.');
+        };
+
+        const handleImportPdfFile = async (e) => {
+          const file = e.target.files && e.target.files[0];
+          e.target.value = '';
+          if (!file) return;
+
+          try {
+            showToast('PDF 분석 도구를 불러오는 중입니다...');
+            if (!window.pdfjsLib) {
+              await new Promise((resolve, reject) => {
+                const sc = document.createElement('script');
+                sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+                sc.onload = resolve;
+                sc.onerror = reject;
+                document.head.appendChild(sc);
+              });
+              window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+                'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+            }
+
+            const buf = await file.arrayBuffer();
+            const pdfDoc = await window.pdfjsLib.getDocument({ data: buf }).promise;
+            const parsedItems = [];
+            let errorCount = 0;
+
+            let activeDate = null;
+            let activeTime = '';
+            let activeTextLines = [];
+
+            const flushEntry = () => {
+              if (activeDate && activeTextLines.join('\n').trim()) {
+                parsedItems.push({
+                  date: activeDate,
+                  time: activeTime,
+                  text: activeTextLines.join('\n').trim(),
+                  photos: []
+                });
+              }
+              activeTextLines = [];
+            };
+
+            for (let p = 1; p <= pdfDoc.numPages; p++) {
+              const page = await pdfDoc.getPage(p);
+              const textContent = await page.getTextContent();
+
+              const lineMap = {};
+              textContent.items.forEach(item => {
+                const y = Math.round(item.transform[5] / 4) * 4;
+                if (!lineMap[y]) lineMap[y] = [];
+                lineMap[y].push({ x: item.transform[4], str: item.str });
+              });
+
+              const sortedYs = Object.keys(lineMap).map(Number).sort((a, b) => b - a);
+              const lines = sortedYs.map(y =>
+                lineMap[y].sort((a, b) => a.x - b.x).map(i => i.str).join(' ').trim()
+              ).filter(Boolean);
+
+              for (let li = 0; li < lines.length; li++) {
+                const line = lines[li];
+                const fullMatch = line.match(/^(\d{4}[-./]\d{1,2}[-./]\d{1,2})/);
+                const shortMatch = line.match(/^(\d{1,2})[./월]\s*(\d{1,2})일?\s*\(([일월화수목금토])\)/);
+                const timeMatch = line.match(/^(\d{1,2}:\d{2})$/);
+
+                if (fullMatch) {
+                  flushEntry();
+                  activeDate = normalizeDateString(fullMatch[1]);
+                  activeTime = '';
+                } else if (shortMatch) {
+                  flushEntry();
+                  const mo = Number(shortMatch[1]);
+                  const dy = Number(shortMatch[2]);
+                  const wk = shortMatch[3];
+                  const inferredY = inferYearFromWeekday(mo, dy, wk);
+                  activeDate = `${inferredY}-${pad2(mo)}-${pad2(dy)}`;
+                  activeTime = '';
+                } else if (timeMatch) {
+                  flushEntry();
+                  activeTime = normalizeTimeString(timeMatch[1]);
+                } else {
+                  if (activeDate) activeTextLines.push(line);
+                  else errorCount++;
+                }
+              }
+              flushEntry();
+            }
+
+            if (parsedItems.length > 0) {
+              setBulkPdfYear(Number(parsedItems[0].date.slice(0, 4)));
+            }
+            setImportPreview({ isPdf: true, items: parsedItems, errorCount });
+          } catch (err) {
+            showToast('글자 선택이 가능한 PDF만 가져올 수 있습니다.');
+          }
+        };
+
+        const handleApplyBulkPdfYear = () => {
+          if (!importPreview) return;
+          const y = Number(bulkPdfYear);
+          if (!y || y < 1990 || y > 2100) return;
+          setImportPreview(prev => ({
+            ...prev,
+            items: prev.items.map(it => ({ ...it, date: `${y}${it.date.slice(4)}` }))
+          }));
+          showToast(`모든 항목의 연도가 ${y}년으로 일괄 변경되었습니다.`);
+        };
+
+        const handleConfirmImportMerge = () => {
+          if (!importPreview || importPreview.items.length === 0) return;
+          const existingSig = new Set(entries.map(e => `${e.date}|${e.time || ''}|${(e.text || '').trim()}`));
+          let added = 0;
+          const toInsert = [];
+
+          importPreview.items.forEach(it => {
+            const sig = `${it.date}|${it.time || ''}|${it.text.trim()}`;
+            if (!existingSig.has(sig)) {
+              existingSig.add(sig);
+              toInsert.push({
+                id: uid('ent'),
+                date: it.date,
+                time: it.time || '',
+                text: it.text.trim(),
+                photos: it.photos || []
+              });
+              added++;
+            }
+          });
+
+          if (toInsert.length > 0) {
+            setEntries(prev => [...prev, ...toInsert]);
+            const newTags = new Set(tags);
+            toInsert.forEach(e => extractTagNamesFromText(e.text).forEach(t => newTags.add(t)));
+            setTags([...newTags]);
+          }
+
+          setImportPreview(null);
+          showToast(`중복을 제외한 ${added}건의 일기가 추가되었습니다.`);
+        };
+
+        const handleFullBackupJson = () => {
+          try {
+            const payload = {
+              version: 1,
+              exportedAt: new Date().toISOString(),
+              entries,
+              chronicle,
+              bucketData,
+              tags,
+              settings
+            };
+            const blob = new Blob([JSON.stringify(payload)], { type: 'application/json;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `전체백업_일기및버킷_${todayStr}.json`;
+            a.click();
+            URL.revokeObjectURL(url);
+
+            const nowIso = new Date().toISOString();
+            setLastBackup(nowIso);
+            safeSetStorage(STORAGE_KEYS.LAST_BACKUP, nowIso);
+            showToast('사진·일기·연대기·버킷리스트·루틴 전체가 백업되었습니다.');
+          } catch (err) {
+            showToast('백업 파일 생성 중 오류가 발생했습니다.');
+          }
+        };
+
+        const handleSelectRestoreJson = (e) => {
+          const file = e.target.files && e.target.files[0];
+          e.target.value = '';
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = (ev) => {
+            try {
+              const parsed = JSON.parse(ev.target.result);
+              if (!Array.isArray(parsed.entries) && !parsed.bucketData && !parsed.chronicle) {
+                throw new Error('올바른 백업 파일이 아닙니다.');
+              }
+              setRestoreModalData(parsed);
+            } catch (err) {
+              showToast('백업 JSON 파일을 읽을 수 없습니다.');
+            }
+          };
+          reader.readAsText(file);
+        };
+
+        const executeRestore = (mode) => {
+          if (!restoreModalData) return;
+          const d = restoreModalData;
+          if (mode === 'replace') {
+            if (Array.isArray(d.entries)) setEntries(d.entries);
+            if (d.chronicle) {
+              setChronicle({
+                years: [...new Set((d.chronicle.years || []).map(Number))].sort((a, b) => b - a),
+                cells: d.chronicle.cells || {}
+              });
+            }
+            if (d.bucketData) {
+              setBucketData({
+                years: [...new Set((d.bucketData.years || []).map(Number))].sort((a, b) => b - a),
+                items: (d.bucketData.items || []).map(it => ({
+                  ...it,
+                  isRoutine: Boolean(it.isRoutine),
+                  routineMonths: Array.isArray(it.routineMonths) ? it.routineMonths : []
+                }))
+              });
+            }
+            if (Array.isArray(d.tags)) {
+              setTags([...new Set(d.tags.map(normalizeTagName).filter(Boolean))]);
+            }
+            if (d.settings) setSettings(prev => ({ ...prev, ...d.settings }));
+            showToast('백업 데이터로 전체 교체 복원되었습니다.');
+          } else {
+            if (Array.isArray(d.entries)) {
+              const existingSig = new Set(entries.map(e => `${e.date}|${e.time || ''}|${(e.text || '').trim()}`));
+              const merged = [...entries];
+              d.entries.forEach(e => {
+                const sig = `${e.date}|${e.time || ''}|${(e.text || '').trim()}`;
+                if (!existingSig.has(sig)) {
+                  existingSig.add(sig);
+                  merged.push({ ...e, id: uid('ent') });
+                }
+              });
+              setEntries(merged);
+            }
+            if (d.chronicle && d.chronicle.cells) {
+              setChronicle(prev => {
+                const nextYears = [...new Set([...prev.years, ...(d.chronicle.years || [])])].sort((a, b) => b - a);
+                const nextCells = { ...prev.cells };
+                Object.entries(d.chronicle.cells).forEach(([k, arr]) => {
+                  nextCells[k] = [...new Set([...(nextCells[k] || []), ...arr])];
+                });
+                return { years: nextYears, cells: nextCells };
+              });
+            }
+            if (d.bucketData && d.bucketData.items) {
+              setBucketData(prev => {
+                const nextYears = [...new Set([...prev.years, ...(d.bucketData.years || [])])].sort((a, b) => b - a);
+                const sig = new Set(prev.items.map(i => `${i.year}|${i.text.trim()}`));
+                const mergedItems = [...prev.items];
+                d.bucketData.items.forEach(it => {
+                  if (!sig.has(`${it.year}|${it.text.trim()}`)) {
+                    mergedItems.push({
+                      ...it,
+                      id: uid('bk'),
+                      isRoutine: Boolean(it.isRoutine),
+                      routineMonths: Array.isArray(it.routineMonths) ? it.routineMonths : []
+                    });
+                  }
+                });
+                return { years: nextYears, items: mergedItems };
+              });
+            }
+            if (Array.isArray(d.tags)) {
+              setTags(prev => [...new Set([...prev, ...d.tags.map(normalizeTagName).filter(Boolean)])]);
+            }
+            showToast('기존 데이터에 백업 자료가 합쳐졌습니다.');
+          }
+          setRestoreModalData(null);
+        };
+
+        const pdfGroupedDays = useMemo(() => {
+          const filtered = pdfYearFilter === 'all'
+            ? entries
+            : entries.filter(e => e.date.startsWith(String(pdfYearFilter)));
+          const sorted = [...filtered].sort((a, b) => a.date.localeCompare(b.date) || (a.time || '').localeCompare(b.time || ''));
+          const map = {};
+          sorted.forEach(e => {
+            if (!map[e.date]) map[e.date] = [];
+            map[e.date].push(e);
+          });
+          return Object.entries(map);
+        }, [entries, pdfYearFilter]);
+
+        return h('div', { className: 'flex-1 overflow-y-auto p-4 pb-12 space-y-4 bg-[#FAF8F5] thin-scroll' },
+          backupOverdue && h('div', { className: 'bg-red-50 border border-red-200 rounded-2xl p-3.5 flex items-center justify-between gap-2' },
+            h('div', { className: 'text-xs text-red-800' },
+              h('p', { className: 'font-bold' }, '데이터 백업을 권장합니다'),
+              h('p', { className: 'mt-0.5' }, '마지막 전체 백업 후 30일이 지났거나 백업 이력이 없습니다.')
+            ),
+            h('button', {
+              onClick: handleFullBackupJson,
+              className: 'px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold shrink-0'
+            }, '지금 백업')
+          ),
+
+          // 1. 버킷리스트 & 일기 제미나이 AI 키 설정
+          h('div', { className: 'bg-white border border-[#E6E0D6] rounded-2xl p-4 space-y-2.5' },
+            h('div', { className: 'flex items-center justify-between' },
+              h('h3', { className: 'text-sm font-bold text-[#26231F]' }, '제미나이 AI 설정 (일기 정신분석 · 버킷리스트)'),
+              aiTestState.status === 'ok' && h('span', { className: 'text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700' }, '연결됨')
+            ),
+            h('p', { className: 'text-xs text-[#6E685F] leading-relaxed' },
+              'Google AI Studio(',
+              h('strong', null, 'aistudio.google.com'),
+              ')에서 무료 키를 발급받아 넣고 ',
+              h('strong', null, '[저장·테스트]'),
+              '를 누르면 일기 정신분석과 버킷리스트 손글씨 사진 읽기(OCR)까지 모두 작동합니다.'
+            ),
+            h('div', { className: 'flex gap-1.5' },
+              h('input', {
+                type: 'text',
+                value: localKeyInput,
+                onChange: (e) => setLocalKeyInput(e.target.value),
+                placeholder: 'AIzaSy... 키 붙여넣기',
+                className: 'flex-1 bg-[#FAF8F5] border border-[#DCD5C9] rounded-xl px-3 py-2 text-[16px] text-[#26231F] focus:outline-none'
+              }),
+              h('button', {
+                type: 'button',
+                onClick: () => onTestGeminiKey(localKeyInput),
+                disabled: aiTestState.status === 'testing',
+                className: 'px-3.5 py-2 rounded-xl font-bold text-xs shrink-0 disabled:opacity-50',
+                style: { backgroundColor: theme.main, color: theme.ink }
+              }, aiTestState.status === 'testing' ? '확인 중...' : '저장·테스트')
+            ),
+            aiTestState.message && h('div', {
+              className: `p-2.5 rounded-xl text-xs font-semibold leading-snug ${
+                aiTestState.status === 'ok'
+                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                  : aiTestState.status === 'error'
+                  ? 'bg-red-50 text-red-700 border border-red-200'
+                  : 'bg-[#FAF8F5] text-[#5C554B] border border-[#E6E0D6]'
+              }`
+            }, aiTestState.message)
+          ),
+
+          // 2. 엑셀(.xlsx) & PDF 내보내기
+          h('div', { className: 'bg-white border border-[#E6E0D6] rounded-2xl p-4 space-y-3' },
+            h('h3', { className: 'text-sm font-bold text-[#26231F]' }, '엑셀 · PDF 내보내기'),
+            h('div', { className: 'grid grid-cols-2 gap-2 text-xs' },
+              h('button', {
+                onClick: handleExportExcel,
+                className: 'py-2.5 px-3 rounded-xl font-bold flex items-center justify-center gap-1',
+                style: { backgroundColor: theme.main, color: theme.ink }
+              },
+                h(SvgIcon, { name: 'download', className: 'w-3.5 h-3.5' }),
+                h('span', null, '엑셀(.xlsx) 저장')
+              ),
+              h('button', {
+                onClick: () => setPdfPreviewOpen(true),
+                className: 'py-2.5 px-3 rounded-xl bg-[#FAF8F5] border border-[#E6E0D6] font-bold text-[#26231F]'
+              }, '일기 PDF 보기·저장')
+            ),
+            h('p', { className: 'text-[11px] text-[#7A7368]' },
+              '저장된 엑셀 파일에는 ',
+              h('strong', null, '일기 · 연대기 · 버킷리스트(루틴 포함)'),
+              ' 시트가 모두 포함되며, 구글 시트 앱에서도 바로 열립니다.'
+            )
+          ),
+
+          // 3. 외부 엑셀 / PDF 일기 가져오기
+          h('div', { className: 'bg-white border border-[#E6E0D6] rounded-2xl p-4 space-y-3' },
+            h('h3', { className: 'text-sm font-bold text-[#26231F]' }, '외부 엑셀 · PDF 일기 가져오기'),
+            h('div', { className: 'overflow-x-auto border border-[#E6E0D6] rounded-xl text-[11px]' },
+              h('table', { className: 'w-full text-left border-collapse' },
+                h('thead', { className: 'bg-[#F5F2EC] text-[#4A443C]' },
+                  h('tr', null,
+                    h('th', { className: 'p-2 border-r border-[#E6E0D6]' }, '날짜'),
+                    h('th', { className: 'p-2 border-r border-[#E6E0D6]' }, '시간(선택)'),
+                    h('th', { className: 'p-2 border-r border-[#E6E0D6]' }, '본문'),
+                    h('th', { className: 'p-2' }, '해시태그')
+                  )
+                ),
+                h('tbody', null,
+                  h('tr', { className: 'bg-white text-[#6E685F]' },
+                    h('td', { className: 'p-2 border-r border-[#E6E0D6]' }, '2025-12-10'),
+                    h('td', { className: 'p-2 border-r border-[#E6E0D6]' }, '11:18'),
+                    h('td', { className: 'p-2 border-r border-[#E6E0D6]' }, '오늘의 기록'),
+                    h('td', { className: 'p-2' }, '#통찰')
+                  )
+                )
+              )
+            ),
+            h('div', { className: 'grid grid-cols-2 gap-2 text-xs' },
+              h('button', {
+                onClick: handleDownloadTemplateXlsx,
+                className: 'py-2 px-3 rounded-xl bg-[#FAF8F5] border border-[#E6E0D6] font-semibold text-[#3B3630]'
+              }, '.xlsx 양식 다운로드'),
+              h('button', {
+                onClick: handleDownloadTemplatePdf,
+                className: 'py-2 px-3 rounded-xl bg-[#FAF8F5] border border-[#E6E0D6] font-semibold text-[#3B3630]'
+              }, '.pdf 양식 다운로드')
+            ),
+            h('div', { className: 'grid grid-cols-2 gap-2 text-xs' },
+              h('label', {
+                className: 'py-2.5 px-3 rounded-xl font-bold flex items-center justify-center gap-1 cursor-pointer',
+                style: { backgroundColor: theme.soft, color: theme.ink, border: `1px solid ${theme.border}` }
+              },
+                h(SvgIcon, { name: 'upload', className: 'w-3.5 h-3.5' }),
+                h('span', null, '엑셀·CSV 올리기'),
+                h('input', { type: 'file', accept: '.xlsx,.xls,.csv', className: 'hidden', onChange: handleImportExcelFile })
+              ),
+              h('label', {
+                className: 'py-2.5 px-3 rounded-xl font-bold flex items-center justify-center gap-1 cursor-pointer bg-[#FAF8F5] border border-[#DCD5C9] text-[#26231F]'
+              },
+                h(SvgIcon, { name: 'upload', className: 'w-3.5 h-3.5' }),
+                h('span', null, 'PDF 파일 올리기'),
+                h('input', { type: 'file', accept: '.pdf,application/pdf', className: 'hidden', onChange: handleImportPdfFile })
+              )
+            )
+          ),
+
+          // 4. 화면 꾸미기
+          h('div', { className: 'bg-white border border-[#E6E0D6] rounded-2xl p-4 space-y-3.5' },
+            h('h3', { className: 'text-sm font-bold text-[#26231F]' }, '화면 꾸미기'),
+            h('div', null,
+              h('span', { className: 'text-xs font-semibold text-[#6E685F] block mb-1.5' }, '글자 크기'),
+              h('div', { className: 'grid grid-cols-4 gap-1.5' },
+                FONT_SIZES.map((fs, idx) =>
+                  h('button', {
+                    key: fs.label,
+                    onClick: () => setSettings(prev => ({ ...prev, size: idx })),
+                    className: 'py-1.5 rounded-xl text-xs font-bold border',
+                    style: settings.size === idx
+                      ? { backgroundColor: theme.main, color: theme.ink, borderColor: theme.border }
+                      : { backgroundColor: '#FAF8F5', color: '#4A443C', borderColor: '#E6E0D6' }
+                  }, fs.label)
+                )
+              )
+            ),
+            h('div', null,
+              h('span', { className: 'text-xs font-semibold text-[#6E685F] block mb-1.5' }, '글꼴 스타일'),
+              h('div', { className: 'grid grid-cols-3 gap-1.5' },
+                FONTS.map((f, idx) =>
+                  h('button', {
+                    key: f.name,
+                    onClick: () => setSettings(prev => ({ ...prev, font: idx })),
+                    style: {
+                      fontFamily: f.css,
+                      ...(settings.font === idx
+                        ? { backgroundColor: theme.main, color: theme.ink, borderColor: theme.border }
+                        : { backgroundColor: '#FAF8F5', color: '#4A443C', borderColor: '#E6E0D6' })
+                    },
+                    className: 'py-2 rounded-xl text-xs font-bold border'
+                  }, f.name)
+                )
+              )
+            ),
+            h('div', null,
+              h('span', { className: 'text-xs font-semibold text-[#6E685F] block mb-1.5' }, '포인트 색상'),
+              h('div', { className: 'flex items-center gap-2.5' },
+                THEMES.map((t, idx) =>
+                  h('button', {
+                    key: t.name,
+                    onClick: () => setSettings(prev => ({ ...prev, theme: idx })),
+                    className: `w-8 h-8 rounded-full border-2 transition ${settings.theme === idx ? 'scale-110 border-[#26231F]' : 'border-transparent'}`,
+                    style: { backgroundColor: t.main },
+                    title: t.name
+                  })
+                )
+              )
+            ),
+            h('div', { className: 'space-y-2 pt-1 border-t border-[#F0ECE4]' },
+              h('div', { className: 'flex items-center justify-between' },
+                h('span', { className: 'text-xs font-semibold text-[#6E685F]' }, '타임라인 배경 사진'),
+                h('div', { className: 'flex items-center gap-1.5' },
+                  h('label', { className: 'px-3 py-1.5 rounded-xl bg-[#F5F2EC] text-xs font-bold text-[#3B3630] cursor-pointer' },
+                    '사진 선택',
+                    h('input', { type: 'file', accept: 'image/*', className: 'hidden', onChange: handleBgUpload })
+                  ),
+                  settings.bg && h('button', {
+                    onClick: () => setSettings(prev => ({ ...prev, bg: '' })),
+                    className: 'px-2.5 py-1.5 rounded-xl bg-red-50 text-red-600 text-xs font-bold'
+                  }, '제거')
+                )
+              ),
+              settings.bg && h('div', { className: 'flex items-center gap-3 text-xs text-[#6E685F]' },
+                h('span', null, '투명도'),
+                h('input', {
+                  type: 'range',
+                  min: '0.05',
+                  max: '0.8',
+                  step: '0.05',
+                  value: settings.op,
+                  onChange: (e) => setSettings(prev => ({ ...prev, op: parseFloat(e.target.value) })),
+                  className: 'flex-1'
+                }),
+                h('span', null, `${Math.round(settings.op * 100)}%`)
+              )
+            )
+          ),
+
+          // 5. 전체 로컬 백업 · 복원 (.json)
+          h('div', { className: 'bg-white border border-[#E6E0D6] rounded-2xl p-4 space-y-3' },
+            h('div', { className: 'flex items-center justify-between' },
+              h('h3', { className: 'text-sm font-bold text-[#26231F]' }, '전체 백업 · 복원 (.json)'),
+              lastBackup && h('span', { className: 'text-[11px] text-[#8C8478]' }, `최근: ${lastBackup.slice(0, 10)}`)
+            ),
+            h('div', { className: 'grid grid-cols-2 gap-2 text-xs' },
+              h('button', {
+                onClick: handleFullBackupJson,
+                className: 'py-2.5 rounded-xl font-bold',
+                style: { backgroundColor: theme.main, color: theme.ink }
+              }, 'JSON 파일 저장'),
+              h('label', { className: 'py-2.5 rounded-xl bg-[#FAF8F5] border border-[#E6E0D6] font-bold text-[#26231F] text-center cursor-pointer' },
+                'JSON 파일 복원',
+                h('input', { type: 'file', accept: '.json,application/json', className: 'hidden', onChange: handleSelectRestoreJson })
+              )
+            )
+          ),
+
+          // 가져오기 미리보기 모달
+          importPreview && h('div', { className: 'absolute inset-0 z-50 bg-black/50 flex items-end justify-center' },
+            h('div', { className: 'bg-white w-full rounded-t-3xl p-4 max-h-[82%] flex flex-col space-y-3' },
+              h('div', { className: 'flex items-center justify-between pb-2 border-b border-[#EFECE6]' },
+                h('span', { className: 'text-sm font-bold text-[#26231F]' },
+                  `인식 ${importPreview.items.length}건 · 형식 오류 ${importPreview.errorCount}건`
+                ),
+                h('button', { onClick: () => setImportPreview(null), className: 'p-1 text-[#7A7368]' },
+                  h(SvgIcon, { name: 'x', className: 'w-4 h-4' })
+                )
+              ),
+              importPreview.isPdf && importPreview.items.length > 0 && h('div', {
+                className: 'flex items-center justify-between gap-2 bg-[#FAF8F5] p-2.5 rounded-xl border border-[#E6E0D6] text-xs'
+              },
+                h('span', { className: 'font-semibold text-[#4A443C]' }, 'PDF 연도 일괄 변경:'),
+                h('div', { className: 'flex items-center gap-1.5' },
+                  h('input', {
+                    type: 'number',
+                    value: bulkPdfYear,
+                    onChange: (e) => setBulkPdfYear(e.target.value),
+                    className: 'w-20 bg-white border border-[#DCD5C9] rounded-lg px-2 py-1 text-[16px]'
+                  }),
+                  h('button', {
+                    onClick: handleApplyBulkPdfYear,
+                    className: 'px-2.5 py-1.5 rounded-lg bg-[#26231F] text-white font-bold'
+                  }, '적용')
+                )
+              ),
+              h('div', { className: 'flex-1 overflow-y-auto space-y-2 thin-scroll' },
+                importPreview.items.map((it, idx) =>
+                  h('div', { key: idx, className: 'p-2.5 rounded-xl bg-[#FAF8F5] border border-[#E6E0D6] text-xs space-y-1' },
+                    h('div', { className: 'font-bold text-[#4A443C]' }, `${it.date} ${it.time}`),
+                    h('p', { className: 'text-[#26231F] whitespace-pre-line' }, it.text)
+                  )
+                )
+              ),
+              h('button', {
+                onClick: handleConfirmImportMerge,
+                disabled: importPreview.items.length === 0,
+                className: 'w-full py-3 rounded-2xl text-xs font-bold disabled:opacity-40',
+                style: { backgroundColor: theme.main, color: theme.ink }
+              }, '기존 일기에 추가하기 (중복 제외)')
+            )
+          ),
+
+          // 백업 복원 모드 선택 모달
+          restoreModalData && h('div', { className: 'absolute inset-0 z-50 bg-black/50 flex items-center justify-center p-4' },
+            h('div', { className: 'bg-white rounded-3xl p-5 w-full max-w-xs space-y-3.5 shadow-xl' },
+              h('h3', { className: 'text-sm font-bold text-[#26231F]' }, '전체 백업 복원 방식'),
+              h('p', { className: 'text-xs text-[#6E685F] leading-relaxed' },
+                `일기 ${(restoreModalData.entries || []).length}건, 버킷리스트 ${(restoreModalData.bucketData && restoreModalData.bucketData.items ? restoreModalData.bucketData.items.length : 0)}건이 들어 있습니다. 어떻게 복원할까요?`
+              ),
+              h('div', { className: 'space-y-2 text-xs' },
+                h('button', {
+                  onClick: () => executeRestore('merge'),
+                  className: 'w-full py-2.5 rounded-xl font-bold',
+                  style: { backgroundColor: theme.main, color: theme.ink }
+                }, '합치기 (기존 기록 유지 + 새 기록 추가)'),
+                h('button', {
+                  onClick: () => executeRestore('replace'),
+                  className: 'w-full py-2.5 rounded-xl bg-red-50 text-red-600 font-bold'
+                }, '바꾸기 (기존 기록 지우고 백업으로 덮어쓰기)'),
+                h('button', {
+                  onClick: () => setRestoreModalData(null),
+                  className: 'w-full py-2 rounded-xl bg-[#F3EFE8] text-[#5C554B] font-semibold'
+                }, '취소')
+              )
+            )
+          ),
+
+          // 일기 PDF 인쇄 미리보기 모달
+          pdfPreviewOpen && h('div', { className: 'fixed inset-0 z-50 bg-white flex flex-col' },
+            h('div', { className: 'no-print bg-[#FAF8F5] border-b border-[#E6E0D6] px-4 py-3 flex items-center justify-between gap-2' },
+              h('div', { className: 'flex items-center gap-2' },
+                h('button', { onClick: () => setPdfPreviewOpen(false), className: 'p-1.5 rounded-full bg-white border border-[#E6E0D6]' },
+                  h(SvgIcon, { name: 'x', className: 'w-4 h-4' })
+                ),
+                h('select', {
+                  value: pdfYearFilter,
+                  onChange: (e) => setPdfYearFilter(e.target.value),
+                  className: 'bg-white border border-[#DCD5C9] rounded-xl px-2.5 py-1.5 text-xs font-bold'
+                },
+                  h('option', { value: 'all' }, '전체 기간'),
+                  availableYears.map(y => h('option', { key: y, value: y }, `${y}년`))
+                )
+              ),
+              h('button', {
+                onClick: () => window.print(),
+                className: 'px-4 py-2 rounded-xl text-xs font-bold shadow-xs',
+                style: { backgroundColor: theme.main, color: theme.ink }
+              }, '인쇄 / PDF 저장')
+            ),
+            h('div', { id: 'pdf-print-area', className: 'flex-1 overflow-y-auto p-5 max-w-2xl w-full mx-auto space-y-6' },
+              h('div', { className: 'border-b-2 border-[#26231F] pb-3' },
+                h('h1', { className: 'text-lg font-bold text-[#26231F]' }, '타임라인 일기 기록집'),
+                h('p', { className: 'text-xs text-[#6E685F] mt-0.5' },
+                  `기간: ${pdfYearFilter === 'all' ? '전체' : `${pdfYearFilter}년`} · 총 ${pdfGroupedDays.length}일`
+                )
+              ),
+              pdfGroupedDays.length === 0
+                ? h('p', { className: 'text-sm text-[#8C8478] text-center py-10' }, '출력할 일기가 없습니다.')
+                : pdfGroupedDays.map(([dateStr, dayList]) =>
+                    h('div', { key: dateStr, className: 'print-break-inside border-b border-[#E6E0D6] pb-4 space-y-2.5' },
+                      h('h2', { className: 'text-sm font-bold text-[#26231F] bg-[#FAF8F5] px-3 py-1.5 rounded-lg' },
+                        formatFullDateKorean(dateStr)
+                      ),
+                      dayList.map(ent =>
+                        h('div', { key: ent.id, className: 'pl-2 space-y-1.5' },
+                          h('div', { className: 'text-xs text-[#26231F] leading-relaxed whitespace-pre-line' },
+                            ent.time && h('span', { className: 'font-bold text-[#7A7368] mr-2' }, `[${ent.time}]`),
+                            ent.text
+                          ),
+                          ent.photos && ent.photos.length > 0 && h('div', { className: 'grid grid-cols-2 gap-2 pt-1 max-w-md' },
+                            ent.photos.map((src, i) =>
+                              h('img', { key: i, src, alt: '', className: 'w-full h-40 object-cover rounded-lg border border-[#E6E0D6]' })
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+            )
+          )
+        );
+      }
+
+      const rootEl = document.getElementById('root');
+      if (ReactDOM.createRoot) {
+        ReactDOM.createRoot(rootEl).render(h(App));
+      } else {
+        ReactDOM.render(h(App), rootEl);
+      }
+    })();
+  </script>
+</body>
+</html>
