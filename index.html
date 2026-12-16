@@ -597,7 +597,7 @@
           case 'chronicle':
             return h('svg', p,
               h('rect', { x: 3, y: 3, width: 18, height: 18, rx: 2.5 }),
-              h('line', { x1: 3, y1: 9, x2: 21, y2: 9 }),
+              h('line', { x: 3, y1: 9, x2: 21, y2: 9 }),
               h('line', { x1: 3, y1: 15, x2: 21, y2: 15 }),
               h('line', { x1: 9, y1: 3, x2: 9, y2: 21 }),
               h('line', { x1: 15, y1: 3, x2: 15, y2: 21 })
@@ -1967,6 +1967,10 @@
 
         const [staging, setStaging] = useState([]);
         const [targetYear, setTargetYear] = useState(curYear);
+        const [routineYear, setRoutineYear] = useState(() => {
+          const ys = [...new Set([...(bucketData.years || []), curYear].map(Number))].filter(Boolean).sort((a, b) => b - a);
+          return ys[0] || curYear;
+        });
         const [newYearStr, setNewYearStr] = useState('');
         const reviewSectionRef = useRef(null);
 
@@ -1981,22 +1985,38 @@
           return [...ys].map(Number).filter(Boolean).sort((a, b) => b - a);
         }, [bucketData.years, curYear]);
 
+        useEffect(() => {
+          if (sortedYears.length > 0 && !sortedYears.includes(routineYear)) {
+            setRoutineYear(sortedYears[0]);
+          }
+        }, [sortedYears, routineYear]);
+
         const catNames = useMemo(() => BUCKET_CATEGORIES.map(c => c.name), []);
 
-        const currentYearItems = useMemo(() => {
-          return bucketData.items.filter(it => Number(it.year) === curYear);
-        }, [bucketData.items, curYear]);
+        const routineYearItems = useMemo(() => {
+          return bucketData.items.filter(it => Number(it.year) === routineYear);
+        }, [bucketData.items, routineYear]);
 
         const routineItems = useMemo(() => {
-          return currentYearItems.filter(it => Boolean(it.isRoutine));
-        }, [currentYearItems]);
+          return routineYearItems.filter(it => Boolean(it.isRoutine));
+        }, [routineYearItems]);
+
+        const prevYearRoutines = useMemo(() => {
+          return bucketData.items.filter(it => Number(it.year) === routineYear - 1 && Boolean(it.isRoutine));
+        }, [bucketData.items, routineYear]);
 
         const routineMonthStats = useMemo(() => {
           const total = routineItems.length;
-          const doneThisMonth = routineItems.filter(it => (it.routineMonths || []).includes(curMonth)).length;
-          const rate = total > 0 ? Math.round((doneThisMonth / total) * 100) : 0;
-          return { total, doneThisMonth, rate };
-        }, [routineItems, curMonth]);
+          if (routineYear === curYear) {
+            const doneThisMonth = routineItems.filter(it => (it.routineMonths || []).includes(curMonth)).length;
+            const rate = total > 0 ? Math.round((doneThisMonth / total) * 100) : 0;
+            return { label: `${curMonth}월 ${doneThisMonth}/${total} (${rate}%)`, rate };
+          }
+          const totalChecked = routineItems.reduce((sum, it) => sum + ((it.routineMonths || []).length), 0);
+          const totalCells = total * 12;
+          const rate = totalCells > 0 ? Math.round((totalChecked / totalCells) * 100) : 0;
+          return { label: `연간 ${totalChecked}/${totalCells} (${rate}%)`, rate };
+        }, [routineItems, routineYear, curYear, curMonth]);
 
         const toggleRoutineTarget = (itemId) => {
           setBucketData(prev => ({
@@ -2032,6 +2052,47 @@
           }));
         };
 
+        const handleCopyPrevYearRoutines = () => {
+          if (prevYearRoutines.length === 0) return;
+          const existingTexts = new Set(routineYearItems.map(it => it.text.trim()));
+          let addedCount = 0;
+          let updatedCount = 0;
+
+          setBucketData(prev => {
+            const nextItems = prev.items.map(it => {
+              if (Number(it.year) === routineYear && !it.isRoutine && prevYearRoutines.some(pr => pr.text.trim() === it.text.trim())) {
+                updatedCount++;
+                return { ...it, isRoutine: true, routineMonths: Array.isArray(it.routineMonths) ? it.routineMonths : [] };
+              }
+              return it;
+            });
+
+            prevYearRoutines.forEach(pr => {
+              if (!existingTexts.has(pr.text.trim())) {
+                nextItems.push({
+                  id: uid('bk'),
+                  year: routineYear,
+                  category: pr.category,
+                  text: pr.text,
+                  done: false,
+                  doneDate: '',
+                  hold: false,
+                  note: '',
+                  isRoutine: true,
+                  routineMonths: [],
+                  needsCheck: false
+                });
+                addedCount++;
+              }
+            });
+
+            return { ...prev, items: nextItems };
+          });
+
+          const totalMoved = addedCount + updatedCount;
+          showToast(totalMoved > 0 ? `${routineYear - 1}년 루틴 ${totalMoved}개를 ${routineYear}년으로 가져왔습니다.` : '이미 모두 등록되어 있습니다.');
+        };
+
         const handleAddYear = (rawVal) => {
           const y = parseInt(rawVal, 10);
           if (!y || y < 2000 || y > 2100) {
@@ -2043,6 +2104,7 @@
             years: [...new Set([...prev.years, y])].sort((a, b) => b - a)
           }));
           setTargetYear(y);
+          setRoutineYear(y);
           setNewYearStr('');
           showToast(`${y}년이 추가되었습니다.`);
         };
@@ -2227,7 +2289,7 @@
             doneDate: s.done ? todayStr : '',
             hold: false,
             note: '',
-            isRoutine: targetYear === curYear ? Boolean(s.isRoutine) : false,
+            isRoutine: Boolean(s.isRoutine),
             routineMonths: [],
             needsCheck: false
           }));
@@ -2490,7 +2552,7 @@
                               onClick: () => setStaging(prev => prev.map(s => s.id === item.id ? { ...s, needsCheck: false } : s)),
                               className: 'text-[10px] font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-800'
                             }, '확인 필요'),
-                            targetYear === curYear && h('button', {
+                            h('button', {
                               onClick: () => setStaging(prev => prev.map(s => s.id === item.id ? { ...s, isRoutine: !s.isRoutine } : s)),
                               className: `text-[10px] font-bold px-2 py-0.5 rounded border ${
                                 item.isRoutine
@@ -2592,31 +2654,42 @@
                 ),
                 h('tbody', null,
                   sortedYears.map(y => {
-                    const yItems = bucketData.items.filter(it => it.year === y);
+                    const yItems = bucketData.items.filter(it => Number(it.year) === y);
                     const doneCnt = yItems.filter(it => it.done).length;
+                    const pct = yItems.length > 0 ? Math.round((doneCnt / yItems.length) * 100) : 0;
+
                     return h('tr', { key: y, className: 'border-b border-[#D8D2C7]' },
-                      h('td', { className: 'sticky left-0 z-10 bg-[#F7F3EC] border-r border-[#D8D2C7] align-top p-2.5' },
-                        h('div', { className: 'text-sm font-bold text-[#2C2A27]' }, `${y}년`),
-                        h('div', { className: 'text-[11px] text-[#6E685F] mt-0.5' }, `${doneCnt}/${yItems.length} 완료`),
+                      h('td', { className: 'sticky left-0 z-10 bg-[#F7F3EC] border-r border-[#D8D2C7] p-2.5 align-top space-y-1.5' },
+                        h('div', { className: 'flex items-baseline justify-between' },
+                          h('span', { className: 'text-sm font-bold text-[#2C2A27]' }, `${y}년`),
+                          h('span', { className: 'text-[11px] font-bold text-[#6E685F]' }, `${pct}%`)
+                        ),
+                        h('div', { className: 'text-[11px] text-[#4A443C]' }, `${doneCnt} / ${yItems.length}`),
+                        h('div', { className: 'w-full h-1.5 bg-[#E6E0D6] rounded-full overflow-hidden' },
+                          h('div', { className: 'h-full bg-[#4A6B53]', style: { width: `${pct}%` } })
+                        ),
                         h('button', {
                           onClick: () => { setTargetYear(y); setSubView('add'); },
-                          className: 'mt-2 w-full py-1 rounded-lg bg-white border border-[#D8D2C7] text-[10px] font-bold text-[#4A443C]'
+                          className: 'w-full py-1 rounded-lg bg-white border border-[#D8D2C7] text-[10px] font-bold text-[#4A443C]'
                         }, '+ 추가')
                       ),
                       BUCKET_CATEGORIES.map(cat => {
-                        const cellItems = yItems.filter(it => it.category === cat.name);
-                        return h('td', { key: cat.name, className: 'align-top p-2 border-r border-[#E6E0D6] bg-white/75' },
-                          h('div', { className: 'space-y-1.5 min-h-[68px]' },
-                            cellItems.length === 0
-                              ? h('div', { className: 'h-14 flex items-center justify-center text-xs text-[#C9C1B4]' }, '—')
-                              : cellItems.map(it =>
+                        const cItems = yItems.filter(it => it.category === cat.name);
+                        return h('td', {
+                          key: cat.name,
+                          className: 'align-top p-2 border-r border-[#D8D2C7] bg-[#FDFBF7]/70 min-h-[68px]'
+                        },
+                          cItems.length === 0
+                            ? h('div', { className: 'h-12 flex items-center justify-center text-xs text-[#C4BCB0]' }, '—')
+                            : h('div', { className: 'space-y-1.5' },
+                                cItems.map(it =>
                                   h('div', {
                                     key: it.id,
-                                    className: 'p-2 rounded-xl bg-white border border-[#E6E0D6] flex items-start gap-1.5 shadow-2xs'
+                                    className: 'p-2 rounded-lg bg-white border border-[#E6E0D6] flex items-start gap-1.5'
                                   },
                                     h('input', {
                                       type: 'checkbox',
-                                      checked: it.done,
+                                      checked: Boolean(it.done),
                                       onChange: () => toggleBucketDone(it.id),
                                       className: 'paper-check mt-0.5'
                                     }),
@@ -2625,11 +2698,13 @@
                                       className: 'flex-1 min-w-0 cursor-pointer'
                                     },
                                       h('p', {
-                                        className: `text-xs leading-snug break-words ${it.done ? 'line-through text-[#9E9689]' : it.hold ? 'text-[#8C8478]' : 'text-[#2C2A27]'}`
+                                        className: `text-xs leading-snug break-words ${
+                                          it.done ? 'line-through text-[#9E9689]' : it.hold ? 'text-[#8C8479]' : 'text-[#2C2A27]'
+                                        }`
                                       }, it.text),
-                                      (it.hold || it.doneDate || it.note || (it.year === curYear && it.isRoutine)) &&
+                                      (it.hold || it.doneDate || it.note || it.isRoutine) &&
                                         h('div', { className: 'mt-1 flex flex-wrap gap-1 text-[10px]' },
-                                          it.year === curYear && it.isRoutine && h('span', { className: 'px-1.5 rounded bg-[#EFEAE0] text-[#2C2A27] font-bold' },
+                                          it.isRoutine && h('span', { className: 'px-1.5 rounded bg-[#EFEAE0] text-[#2C2A27] font-bold' },
                                             `루틴 ${(it.routineMonths || []).length}/12`
                                           ),
                                           it.hold && h('span', { className: 'px-1.5 rounded bg-[#EFEAE0] text-[#6E685F]' }, '보류'),
@@ -2639,7 +2714,7 @@
                                     )
                                   )
                                 )
-                          )
+                              )
                         );
                       })
                     );
@@ -2649,18 +2724,23 @@
             )
           ),
 
-          // 서브뷰 3: 루틴 (당해 연도 버킷리스트 연동 월별 매트릭스 표)
+          // 서브뷰 3: 루틴 (선택한 연도 버킷리스트 연동 월별 매트릭스 표)
           subView === 'routine' && h('div', { className: 'flex-1 flex flex-col overflow-hidden bg-[#FAF8F5]' },
             h('div', { className: 'bg-[#FDFBF7] border-b border-[#D8D2C7] px-3.5 py-3 space-y-2 shrink-0' },
+              // 연도 전환 알약 버튼
               h('div', { className: 'flex items-center justify-between gap-2' },
-                h('div', null,
-                  h('div', { className: 'flex items-center gap-1.5' },
-                    h('span', { className: 'text-sm font-bold text-[#2C2A27]' }, `${curYear}년 월간 루틴 표`),
-                    h('span', { className: 'text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#EFEAE0] text-[#5C554B] border border-[#D8D2C7]' },
-                      `${curMonth}월 ${routineMonthStats.doneThisMonth}/${routineMonthStats.total} (${routineMonthStats.rate}%)`
-                    )
-                  ),
-                  h('p', { className: 'text-[11px] text-[#6E685F] mt-0.5' }, '표 칸을 눌러 매달 1회 실행 여부를 체크하세요 (옆으로 밀어 1~12월 확인)')
+                h('div', { className: 'flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5' },
+                  sortedYears.map(y =>
+                    h('button', {
+                      key: y,
+                      onClick: () => setRoutineYear(y),
+                      className: `px-2.5 py-1 rounded-xl text-xs font-bold border shrink-0 transition ${
+                        routineYear === y
+                          ? 'bg-[#2C2A27] text-[#FAF8F5] border-[#2C2A27]'
+                          : 'bg-white text-[#4A443C] border-[#D8D2C7] hover:bg-[#F3EFE8]'
+                      }`
+                    }, `${y}년`)
+                  )
                 ),
                 h('button', {
                   onClick: () => setRoutinePickerOpen(v => !v),
@@ -2672,6 +2752,18 @@
                 }, routinePickerOpen ? '선택 완료' : '+ 루틴 목표 선택')
               ),
 
+              h('div', { className: 'flex items-center justify-between gap-2' },
+                h('div', null,
+                  h('div', { className: 'flex items-center gap-1.5' },
+                    h('span', { className: 'text-sm font-bold text-[#2C2A27]' }, `${routineYear}년 월간 루틴 표`),
+                    h('span', { className: 'text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#EFEAE0] text-[#5C554B] border border-[#D8D2C7]' },
+                      routineMonthStats.label
+                    )
+                  ),
+                  h('p', { className: 'text-[11px] text-[#6E685F] mt-0.5' }, '표 칸을 눌러 매달 1회 실행 여부를 체크하세요 (옆으로 밀어 1~12월 확인)')
+                )
+              ),
+
               h('div', { className: 'w-full h-1.5 bg-[#E8E2D7] rounded-full overflow-hidden' },
                 h('div', {
                   className: 'h-full rounded-full transition-all duration-300',
@@ -2680,19 +2772,25 @@
               ),
 
               routinePickerOpen && h('div', { className: 'pt-2 border-t border-[#E6E0D6] space-y-2' },
-                h('div', { className: 'flex items-center justify-between text-[11px]' },
-                  h('span', { className: 'font-bold text-[#2C2A27]' }, `${curYear}년 버킷리스트에서 표에 넣을 목표 선택`),
-                  h('button', {
-                    onClick: () => { setTargetYear(curYear); setSubView('add'); },
-                    className: 'font-bold underline text-[#5C430D]'
-                  }, '+ 새 목표 추가')
+                h('div', { className: 'flex items-center justify-between text-[11px] gap-2 flex-wrap' },
+                  h('span', { className: 'font-bold text-[#2C2A27]' }, `${routineYear}년 버킷리스트에서 표에 넣을 목표 선택`),
+                  h('div', { className: 'flex items-center gap-2' },
+                    prevYearRoutines.length > 0 && h('button', {
+                      onClick: handleCopyPrevYearRoutines,
+                      className: 'font-bold underline text-[#4A6B53]'
+                    }, `${routineYear - 1}년 루틴 가져오기`),
+                    h('button', {
+                      onClick: () => { setTargetYear(routineYear); setSubView('add'); },
+                      className: 'font-bold underline text-[#5C430D]'
+                    }, '+ 새 목표 추가')
+                  )
                 ),
-                currentYearItems.length === 0
+                routineYearItems.length === 0
                   ? h('p', { className: 'text-xs text-[#8C8478] py-2' },
-                      `${curYear}년에 등록된 버킷리스트가 없습니다. 먼저 [1. 추가하기]에서 목표를 등록해 주세요.`
+                      `${routineYear}년에 등록된 버킷리스트가 없습니다. [1. 추가하기]에서 ${routineYear}년 목표를 등록하거나 작년 루틴을 가져와 보세요.`
                     )
                   : h('div', { className: 'max-h-36 overflow-y-auto space-y-1.5 pr-1 thin-scroll' },
-                      currentYearItems.map(it => {
+                      routineYearItems.map(it => {
                         const catMeta = BUCKET_CATEGORIES.find(c => c.name === it.category) || BUCKET_CATEGORIES[0];
                         return h('label', {
                           key: it.id,
@@ -2721,27 +2819,37 @@
                     h(SvgIcon, { name: 'repeat', className: 'w-5 h-5' })
                   ),
                   h('div', { className: 'space-y-1' },
-                    h('p', { className: 'text-sm font-bold text-[#2C2A27]' }, `아직 루틴 표에 연동된 ${curYear}년 목표가 없어요`),
+                    h('p', { className: 'text-sm font-bold text-[#2C2A27]' }, `아직 루틴 표에 연동된 ${routineYear}년 목표가 없어요`),
                     h('p', { className: 'text-xs text-[#6E685F] leading-relaxed' },
-                      '올해 버킷리스트 중 매달 실천 여부를 체크할 목표를 선택하면',
+                      `${routineYear}년 버킷리스트 중 매달 실천 여부를 체크할 목표를 선택하면`,
                       h('br'),
                       '1월~12월 월별 체크 표가 자동으로 만들어집니다.'
                     )
                   ),
-                  h('button', {
-                    onClick: () => setRoutinePickerOpen(true),
-                    className: 'px-4 py-2.5 rounded-xl bg-[#2C2A27] text-[#FAF8F5] text-xs font-bold'
-                  }, `${curYear}년 버킷리스트에서 목표 선택하기`)
+                  h('div', { className: 'flex flex-col gap-2 w-full max-w-xs' },
+                    h('button', {
+                      onClick: () => setRoutinePickerOpen(true),
+                      className: 'w-full px-4 py-2.5 rounded-xl bg-[#2C2A27] text-[#FAF8F5] text-xs font-bold'
+                    }, `${routineYear}년 버킷리스트에서 목표 선택하기`),
+                    prevYearRoutines.length > 0 && h('button', {
+                      onClick: handleCopyPrevYearRoutines,
+                      className: 'w-full px-4 py-2.5 rounded-xl bg-white border border-[#D8D2C7] text-[#2C2A27] text-xs font-bold'
+                    }, `작년(${routineYear - 1}년) 루틴 목표 ${prevYearRoutines.length}개 그대로 가져오기`),
+                    h('button', {
+                      onClick: () => { setTargetYear(routineYear); setSubView('add'); },
+                      className: 'w-full px-4 py-2 rounded-xl bg-[#F3EFE8] text-[#4A443C] text-xs font-bold'
+                    }, `+ ${routineYear}년 새 루틴 목표 추가하러 가기`)
+                  )
                 )
               : h('div', { className: 'flex-1 overflow-auto thin-scroll' },
                   h('table', { className: 'border-collapse w-full text-left' },
                     h('thead', null,
                       h('tr', null,
                         h('th', { className: 'sticky top-0 left-0 z-30 bg-[#EFEAE0] border-b border-r border-[#D8D2C7] w-40 min-w-[152px] p-2.5 text-xs font-bold text-[#2C2A27]' },
-                          `루틴 목표 (${curYear})`
+                          `루틴 목표 (${routineYear})`
                         ),
                         MONTHS_12.map(m => {
-                          const isCurrentM = m === curMonth;
+                          const isCurrentM = routineYear === curYear && m === curMonth;
                           return h('th', {
                             key: m,
                             className: `sticky top-0 z-20 border-b border-r border-[#D8D2C7] w-12 min-w-[46px] p-2 text-center text-xs font-bold ${
@@ -2780,7 +2888,7 @@
                           ),
                           MONTHS_12.map(m => {
                             const checked = checkedMonths.includes(m);
-                            const isCurrentM = m === curMonth;
+                            const isCurrentM = routineYear === curYear && m === curMonth;
                             return h('td', {
                               key: m,
                               onClick: () => toggleRoutineMonth(item.id, m),
@@ -2810,7 +2918,7 @@
                         MONTHS_12.map(m => {
                           const doneInM = routineItems.filter(it => (it.routineMonths || []).includes(m)).length;
                           const allDone = routineItems.length > 0 && doneInM === routineItems.length;
-                          const isCurrentM = m === curMonth;
+                          const isCurrentM = routineYear === curYear && m === curMonth;
                           return h('td', {
                             key: m,
                             className: `border-r border-[#E2DBD0] p-2 text-center text-[11px] font-bold ${
@@ -2864,7 +2972,7 @@
                   h('option', { value: 'hold' }, '보류')
                 )
               ),
-              Number(detailItem.year) === curYear && h('label', {
+              h('label', {
                 className: 'flex items-center justify-between p-2.5 rounded-xl bg-[#FAF8F5] border border-[#E6E0D6] text-xs cursor-pointer'
               },
                 h('span', { className: 'font-bold text-[#2C2A27]' }, '3. 루틴 표에 연동하여 매달 체크하기'),
@@ -3950,10 +4058,10 @@
             h('div', { className: 'grid grid-cols-2 gap-2 text-xs' },
               h('label', {
                 className: 'py-2.5 px-3 rounded-xl font-bold flex items-center justify-center gap-1 cursor-pointer',
-                style: { backgroundColor: theme.soft, color: theme.ink, border: `1px solid ${theme.border}` }
+                style: { backgroundColor: theme.soft, color: theme.ink }
               },
                 h(SvgIcon, { name: 'upload', className: 'w-3.5 h-3.5' }),
-                h('span', null, '엑셀·CSV 올리기'),
+                h('span', null, '엑셀/CSV 파일 올리기'),
                 h('input', { type: 'file', accept: '.xlsx,.xls,.csv', className: 'hidden', onChange: handleImportExcelFile })
               ),
               h('label', {
